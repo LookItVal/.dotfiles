@@ -38,7 +38,13 @@ if ! $acquired_lock; then
     fi
 fi
 
-if ! command -v nvidia-smi >/dev/null 2>&1; then
+# Never wake a runtime-suspended dGPU just to draw the bar: the resume can
+# stall Xorg (frozen mouse/keyboard for seconds). Reading this file is free.
+gpu_pm=/sys/bus/pci/devices/0000:01:00.0/power/runtime_status
+
+if [[ "$(cat "$gpu_pm" 2>/dev/null)" == suspend* ]]; then
+    payload="NA|0|0|0"
+elif ! command -v nvidia-smi >/dev/null 2>&1; then
     payload="NA|0|0|0"
 else
     query_out=$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1)
