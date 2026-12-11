@@ -24,7 +24,7 @@ local plugins = {
 
 if not vim.g.vscode then
   local terminal_only_plugins = {
-    -- Add terminal-only plugins here.
+    require('plugins.highlight-colors'),
   }
   vim.list_extend(plugins, terminal_only_plugins)
 end
