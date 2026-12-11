@@ -6,3 +6,7 @@
 
 # Private keys that live under ~/.config (which is this repo's config/)
 config/sops/
+
+# local-only
+arch/qobine/
+scripts/picom-watchdog/
