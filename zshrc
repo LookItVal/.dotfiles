@@ -104,8 +104,11 @@ export VISUAL=nvim
 alias pls='sudo $(fc -ln -1)'
 alias fetch='fastfetch --config ~/.config/fastfetch/config.jsonc'
 alias reboot-windows='sudo grub-reboot "Windows Boot Manager" && reboot'
+alias sleep-off='sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target && xset s off && xset -dpms'
+alias sleep-on='sudo systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target && xset s on && xset +dpms'
 (( $+commands[yay] )) && alias update-and-shutdown='~/.dotfiles/scripts/update-and-shutdown'
 (( $+commands[yay] )) && alias update-and-restart='~/.dotfiles/scripts/update-and-shutdown --restart'
+alias galaxy='~/.dotfiles/scripts/update-and-shutdown --ambient --style galaxy'
 (( $+commands[neoclear] )) && alias clear='neoclear --directions all --color "#c6a0f6"'
 (( $+commands[neoclear] )) && alias exit='neoclear --directions all --color "#c6a0f6" --duration 400 --fade 150; exit'
 
