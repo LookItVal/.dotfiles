@@ -9,3 +9,14 @@
 	helper = !/usr/bin/gh auth git-credential
 [init]
 	defaultBranch = main
+[alias]
+	publish = push -u origin HEAD
+[difftool "vscode"]
+	cmd = code --wait --diff $LOCAL $REMOTE
+[diff]
+	tool = nvimdiff
+[difftool]
+	prompt = false
+[patatt]
+	signingkey = ed25519:20261211
+	selector = 20261211
