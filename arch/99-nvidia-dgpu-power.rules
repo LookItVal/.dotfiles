@@ -1,0 +1,8 @@
+# Keep the NVIDIA dGPU awake on AC, let it runtime-suspend on battery.
+# Why: with reverse PRIME the dGPU drives the external monitors, and every
+# runtime resume blocks Xorg for ~2s (frozen screen/cursor). Cost: a few watts.
+# Install: sudo cp this to /etc/udev/rules.d/ (see command in dotfiles notes).
+# PCI address 0000:01:00.0 = NVIDIA GPU; ADP1 = the AC adapter (Mains).
+
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", ACTION=="add|change", RUN+="/bin/sh -c 'echo on > /sys/bus/pci/devices/0000:01:00.0/power/control'"
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="0", ACTION=="add|change", RUN+="/bin/sh -c 'echo auto > /sys/bus/pci/devices/0000:01:00.0/power/control'"
