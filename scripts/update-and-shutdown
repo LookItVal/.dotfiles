@@ -4,13 +4,34 @@
   update-and-shutdown               update, then shut down if (and only if) the update succeeded
   update-and-shutdown --no-shutdown update, but stay on
   update-and-shutdown --restart     update, then reboot instead of powering off (alias: update-and-restart)
-  update-and-shutdown --demo        play the animation with fake progress (no update, no shutdown)
+  update-and-shutdown --demo        a typical update, modelled on your own update history (no update, no shutdown)
+  update-and-shutdown --demo-random [--seed N]   replay one of your real past updates (--demo-last: the latest)
+  update-and-shutdown --demo-huge   REALLY download every installed package into a temp cache (nothing is installed,
+                                    it is deleted afterwards), emulate the rest; recorded so you can replay it
+  update-and-shutdown --demo-huge-emulated   the same huge update with nothing downloaded at all
+  update-and-shutdown --demo-length S   squash/stretch any demo to S seconds, keeping its proportions
+  update-and-shutdown --replay FILE a recorded run (~/.cache/update-and-shutdown/runs/*.jsonl); every real run is recorded
+  update-and-shutdown --demo-info / --calibrate   what the demos are based on / measure your real download speed
+  update-and-shutdown --demo-small | --demo-large | --demo-classic   the hand-made demos
   update-and-shutdown --demo-fail   like --demo, but the fake update fails partway (shows the retreat)
+  update-and-shutdown --demo-speed X  scale demo timing (0.5 = twice as fast)
+  update-and-shutdown --demo-all    play every style in turn, each from start to finish (a demo; add
+                                    --demo-small / --demo-large to pick the length, --demo-speed to scale it)
+  update-and-shutdown --style S     one of the ten styles, random (default), or cycle (rotates every 25 s)
+  update-and-shutdown --ambient     no update at all: the animation alone, forever, like a wallpaper
+                                    (galaxy unless --style is given; alias: galaxy). q or Ctrl+C quits
   update-and-shutdown --single      only use this terminal (default under i3: fullscreen on every monitor)
 
 How it works
   * yay runs in the background with --noconfirm; all of its output goes to a log file
     (~/.cache/update-and-shutdown/last.log).
+  * Three looks (--style). All follow the update's real progress, tint what is moving by stage
+    (downloads cool, builds warm, hooks fresh) and react to each log event (a package fetched, a
+    build step, ...) so long stretches with few log lines keep moving:
+      rain   the original: braille rain pours in from the edges; events send comets down the columns
+      tide   waves rise from the bottom; events drop into the water, bubbles rise all the time
+      sonar  rings spread from the status text, a radar beam sweeps; events ping a new ring
+    Below is how the default (rain) works.
   * The screen is a braille "rain" in Catppuccin mauve that pours in from the top and bottom
     edges. Every column advances on its own, so the fronts stay ragged and never join into a
     line. A football-shaped window around the status text stays open. How far the rain has
@@ -27,6 +48,7 @@ How it works
 
 import argparse
 import atexit
+import collections
 import json
 import math
 import os
@@ -36,10 +58,13 @@ import select
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
+import tempfile
 import termios
 import time
+import zlib
 from pathlib import Path
 
 MAUVE = (198, 160, 246)  # Catppuccin Macchiato mauve, #c6a0f6
@@ -71,8 +96,9 @@ WEIGHT = {"prep": 0.08, "r_dl": 0.12, "r_inst": 0.20, "r_hook": 0.03,
           "a_build": 0.32, "a_inst": 0.17, "a_hook": 0.03}
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\([A-Za-z]")
+RE_TOTALDL = re.compile(r"^Total Download Size:\s+([\d.,]+)\s+(\w+)")
 RE_LIST_HEAD = re.compile(r"^:: (\d+) packages? to upgrade/install")
-RE_LIST_ITEM = re.compile(r"^\d+\s+([\w.+-]+)/\S+")
+RE_LIST_ITEM = re.compile(r"^\d+\s+([\w.+-]+)/(\S+)")
 RE_PKGS = re.compile(r"^Packages? \((\d+)\)")
 RE_DL = re.compile(r"^(\S+) downloading\.\.\.$")
 RE_INST = re.compile(r"^(installing|upgrading|reinstalling|downgrading|removing) (\S+?)\.\.\.$")
@@ -112,12 +138,22 @@ class Progress:
         self.all_done = False
         self.value = 0.0
         self._tmax = 0.0
+        self.ev = []  # events for the renderers: dl, inst, check, hook, build, built, stage
+        self.now = 0.0
+        self.t0 = None  # when the first output arrived
+        self.stage_t = {}  # when each stage began (seconds on the caller's clock)
+        self.dl_bytes = 0  # the download size the package manager announced
+        self.dl_end = None  # set by the caller when a real download part has ended
+        self.estimator = None  # gives the expected seconds of each stage; makes the bar move at the pace of time
+        self.exp = None  # {stage: expected seconds}, known once the package list has been read
+        self.names, self.aur_names = [], []
+        self.dl_total = self.dl_started = self.dl_last = 0  # bytes: of all repo packages / of those started / of the last
 
     # -- layout
     def _layout(self):
         w = {}
         for s in ORDER:
-            w[s] = WEIGHT[s]
+            w[s] = max(0.5, self.exp.get(s, 0.0)) if self.exp else WEIGHT[s]
             if s.startswith("r_") and self.n_repo == 0:
                 w[s] = 0.0
             if s.startswith("a_") and self.n_aur == 0:
@@ -146,13 +182,24 @@ class Progress:
         if self.all_done:
             return 1.0
         start, width = self._layout()[self.cur]
-        return min(start + width - 0.001, self.target() + 1.5 * width / self._units())
+        lead = 1.5 * width / self._units()
+        if self.exp and self.cur == "r_dl" and self.dl_total and not self.dl_last:
+            lead = 0.9 * width  # no package line yet (a download-only run prints them late): trust the clock
+        elif self.exp and self.cur == "r_dl" and self.dl_total and self.dl_last:
+            lead = max(0.01 * width, width * self.dl_last / self.dl_total)  # the package being fetched right now
+        elif self.exp and self.cur == "a_build":
+            lead = 0.9 * width / max(1, self.n_aur or 1)  # one package's whole share: its sources can take 10 s of silence
+        return min(start + width - 0.001, self.target() + lead)
 
     def tick(self, dt):
         self.value = max(self.value, self.target())
         cap = self.soft_cap()
         if self.value < cap:
-            self.value += (cap - self.value) * (1 - math.exp(-dt * 0.15))
+            if self.exp and self.exp.get(self.cur):  # creep forward at the pace this stage is expected to run at
+                _, width = self._layout()[self.cur]
+                self.value = min(cap, self.value + width / max(1.0, self.exp[self.cur]) * dt)
+            else:
+                self.value += (cap - self.value) * (1 - math.exp(-dt * 0.15))
         return self.value
 
     # -- feeding
@@ -165,29 +212,51 @@ class Progress:
             self.frac = max(self.frac, frac)
         else:
             self.cur, self.frac = stage, frac
+            self.stage_t.setdefault(stage, self.now)
+            self.ev.append("stage")
 
-    def feed(self, text):
+    def feed(self, text, now=None):
+        if now is not None:
+            self.now = now
+            if self.t0 is None:
+                self.t0 = now
+                if self.estimator is not None and self.exp is None:
+                    self.exp = self.estimator.typical()  # until the list arrives, pace the prep as a usual update would
         for line in re.split(r"[\r\n]+", text):
             line = ANSI.sub("", line).strip()
             if line:
                 self._line(line)
 
     def _inst_frac(self):
-        return 0.2 * min(self.checks, 5) / 5 + 0.8 * self.inst / max(self.cur_total, 1)
+        c = self.exp.get("_chk", 0.2) if (self.exp and self.cur == "r_inst") else 0.2
+        return c * min(self.checks, 5) / 5 + (1 - c) * self.inst / max(self.cur_total, 1)
 
     def _line(self, line):
         if self.in_list:
             m = RE_LIST_ITEM.match(line)
             if m:
                 self._cnt[1 if m.group(1) == "aur" else 0] += 1
+                (self.aur_names if m.group(1) == "aur" else self.names).append(m.group(2))
                 return
             self.in_list = False
             self.n_repo, self.n_aur = self._cnt
+            if self.estimator is not None:  # now we know what is being updated: how long should each part take?
+                self.exp = self.estimator.expect(self.names, self.aur_names)
+                self.exp["prep"] = max(0.5, self.now - self.t0)  # the prep is already (nearly) over: it took what it took
+                self.dl_total = sum(self.estimator.size(n) for n in self.names)
 
+        if "db.lck is present" in line or "another Pacman instance" in line:
+            self.label = "waiting: the pacman database is locked"
+            return
+        m = RE_TOTALDL.match(line)
+        if m:
+            self.dl_bytes = int(float(m.group(1).replace(",", "")) * UNITS.get(m.group(2), 1))
+            return
         m = RE_LIST_HEAD.match(line)
         if m:
             self.in_list = True
             self._cnt = [0, 0]
+            self.names, self.aur_names = [], []
             self.label = "planning the update"
             self._set("prep", 0.3)
             return
@@ -231,26 +300,48 @@ class Progress:
         m = RE_DL.match(line)
         if m and self.cur == "r_dl":
             self.dl += 1
-            name = re.sub(r"-\d.*$", "", m.group(1))
+            tok = m.group(1)
+            name = tok.rsplit("-", 3)[0] if tok.count("-") >= 3 else re.sub(r"-\d.*$", "", tok)
+            size = self.estimator.size(name) if self.estimator is not None else 0
+            self.ev.append(f"dl|{name}|{size}")
             self.label = f"downloading {name} ({self.dl}/{self.cur_total})"
-            self._set("r_dl", min(self.dl / max(self.cur_total, 1), 1.0))
+            if self.dl_total and size:  # progress by bytes, so 1,000 tiny packages don't look like most of the job
+                self.dl_started += size
+                self.dl_last = size
+                frac = max(0.0, self.dl_started - size) / self.dl_total
+            else:
+                frac = self.dl / max(self.cur_total, 1)
+            if self.exp and self.dl_total and size and self.stage_t.get("r_dl") is not None:
+                done, el = max(0.0, self.dl_started - size), self.now - self.stage_t["r_dl"]
+                if el > 4 and done > 0.03 * self.dl_total:  # enough seen to know the real speed
+                    seen = el * self.dl_total / done
+                    base = self.estimator.expect(self.names, self.aur_names)["r_dl"]
+                    new = min(max(seen, el * 1.02), 4 * base)
+                    if abs(new - self.exp["r_dl"]) > 0.2 * self.exp["r_dl"]:
+                        self.exp["r_dl"] = new
+            self._set("r_dl", min(frac, 1.0))
             return
-        if line.startswith(CHECKS[0]):  # "checking keyring": a new transaction starts installing
+        if line.startswith(CHECKS[0]):  # "checking keyring": a transaction starts verifying
             self.keyring_seen += 1
-            self.inst = self.checks = 0
-            stage = "r_inst" if (self.keyring_seen == 1 and self.n_repo != 0) else "a_inst"
-            self.checks = 1
-            self.label = "checking packages"
+            # Still before the first repo package was installed -> this is the repo transaction (a repeated
+            # keyring line, e.g. a download-only run followed by an emulated install, must not look like the AUR's).
+            repo_phase = self.n_repo != 0 and (self.cur in ("prep", "r_dl") or (self.cur == "r_inst" and self.inst == 0))
+            stage = "r_inst" if repo_phase else "a_inst"
+            if not (stage == "r_inst" and self.cur == "r_inst"):
+                self.inst = self.checks = 0
+            self.checks = max(self.checks, 1)
+            self.label = "checking packages"; self.ev.append("check")
             self._set(stage, self._inst_frac())
             return
         if line.startswith(CHECKS[1:]) and self.cur in ("r_inst", "a_inst"):
             self.checks += 1
-            self.label = "checking packages"
+            self.label = "checking packages"; self.ev.append("check")
             self._set(self.cur, self._inst_frac())
             return
         m = RE_INST.match(line)
         if m and self.cur in ("r_inst", "a_inst"):
             self.inst += 1
+            self.ev.append(f"inst|{m.group(2)}|{self.estimator.size(m.group(2)) if self.estimator is not None else 0}")
             self.label = f"{m.group(1)} {m.group(2)} ({self.inst}/{self.cur_total})"
             self._set(self.cur, self._inst_frac())
             return
@@ -264,7 +355,7 @@ class Progress:
         m = RE_COUNTER.match(line)
         if m and self.cur in ("r_hook", "a_hook"):
             n, total = int(m.group(1)), int(m.group(2))
-            self.label = m.group(3)[:48]
+            self.label = m.group(3)[:48]; self.ev.append("hook")
             self._set(self.cur, n / max(total, 1))
             return
         m = RE_SRCINFO.match(line)
@@ -291,7 +382,7 @@ class Progress:
             if line.startswith("==> Finished making"):
                 self.built += 1
                 self.milestone = 0.0
-                self.build_step = "done"
+                self.build_step = "done"; self.ev.append("built")
                 self._set("a_build", self.built / max(self.n_aur or 1, 1))
                 self._build_label()
                 return
@@ -299,6 +390,7 @@ class Progress:
                 if text in line:
                     self.milestone = max(self.milestone, ms)
                     self.build_step = step
+                    self.ev.append("build")
                     self._set("a_build", (self.built + self.milestone) / max(self.n_aur or 1, 1))
                     self._build_label()
                     return
@@ -311,122 +403,217 @@ class Progress:
 
 
 # --------------------------------------------------------------------------- rendering
+# Colours. Index 0 (mauve) is the house colour; the other accents tint whatever is moving (fronts,
+# crests, rings) according to the stage the update is in, so a long stage looks different from the last.
+ACCENTS = {  # Catppuccin Macchiato
+    "mauve": MAUVE, "sapphire": (125, 196, 228), "teal": (139, 213, 202), "green": (166, 218, 149),
+    "yellow": (238, 212, 159), "peach": (245, 169, 127), "pink": (245, 189, 230), "lavender": (183, 189, 248),
+    "blue": (138, 173, 244), "sky": (145, 215, 227), "maroon": (238, 153, 160), "red": (237, 135, 150),
+}
+ACC_NAMES = list(ACCENTS)
+NACC = len(ACC_NAMES)
+STAGE_ACC = {"prep": "lavender", "r_dl": "sapphire", "r_inst": "mauve", "r_hook": "teal",
+             "a_build": "peach", "a_inst": "pink", "a_hook": "green"}
+assert LEVELS == 16  # colour indices use `& 15` for the brightness step
+
+
+def acc_of(stage):
+    return ACC_NAMES.index(STAGE_ACC.get(stage, "mauve"))
+
+
+# Progress gradient, cool -> warm -> home: the same idea as the usage monitor and the volume faders,
+# but it never goes red, and 100% lands on mauve.
+GRAD_IDX = [ACC_NAMES.index(n) for n in ("lavender", "blue", "sapphire", "sky", "teal", "green",
+                                          "yellow", "peach", "pink", "mauve")]
+
+
+def grad(x):
+    """0..1 -> accent index along the progress gradient."""
+    return GRAD_IDX[min(len(GRAD_IDX) - 1, max(0, int(x * len(GRAD_IDX))))]
+
+
 def _fg(rgb, scale=1.0):
     return "\x1b[38;2;%d;%d;%dm" % tuple(int(c * scale) for c in rgb)
 
 
-IDX_HEAD, IDX_TEXT = LEVELS, LEVELS + 1
+def _whiten(rgb):
+    return tuple(int(c + (255 - c) * 0.55) for c in rgb)
+
+
+# Colour index layout: accent a at brightness l is a*LEVELS + l; then one whitened head per accent; then text.
+IDX_HEAD = NACC * LEVELS  # head of accent a is IDX_HEAD + a
+IDX_TEXT = IDX_HEAD + NACC
 _palettes = {}
 
 
+def _lerp(a, b, f):
+    return tuple(a[i] + (b[i] - a[i]) * f for i in range(3))
+
+
+def _track(keys, n):
+    """n colours sampled evenly along a path through the key colours."""
+    out = []
+    for i in range(n):
+        x = i / (n - 1) * (len(keys) - 1)
+        j = min(int(x), len(keys) - 2)
+        out.append(_lerp(keys[j], keys[j + 1], x - j))
+    return out
+
+
+# Continuous colour banks: smooth blends instead of hopping between the fixed accents above.
+BANK_PROG = _track([ACCENTS[n] for n in ("lavender", "blue", "sapphire", "sky", "teal", "green",
+                                         "yellow", "peach", "pink", "mauve")], 64)
+BANK_STAGE = _track([ACCENTS[STAGE_ACC[st]] for st in ORDER], 49)
+BANK_HEAT = _track([(176, 52, 78), (230, 98, 100), (244, 136, 84), (247, 168, 74),
+                    (247, 204, 96), (252, 236, 160)], 64)
+BANK_GAL = _track([ACCENTS[n] for n in ("yellow", "peach", "pink", "mauve", "lavender", "blue")], 64)
+BW = LEVELS + 1  # a bank entry is 16 brightness steps plus a whitened head
+PBASE = IDX_TEXT + 1
+SBASE = PBASE + len(BANK_PROG) * BW
+HBASE = SBASE + len(BANK_STAGE) * BW
+GBASE = HBASE + len(BANK_HEAT) * BW
+
+
+def pidx(x, l):
+    """Colour index on the progress gradient: x in 0..1, l = 0..15 brightness or 16 for the head."""
+    return PBASE + min(63, max(0, int(x * 63 + 0.5))) * BW + l
+
+
+def hidx(h, l):
+    return HBASE + min(63, max(0, int(h * 63 + 0.5))) * BW + l
+
+
+def _soft_lut():
+    out = []
+    for i in range(64):
+        x = min(1.0, max(0.0, (i - 3) / 52))
+        out.append(x * x * (3 - 2 * x))
+    return out
+
+
+SOFT = _soft_lut()  # smoothstep of (squared normalised distance from the status text * 20)
+
+
 def palette(fade_step):
-    """colour index -> escape code. 0..LEVELS-1 are mauve at rising brightness."""
+    """colour index -> escape code, for one step of the final fade to black."""
     if fade_step not in _palettes:
         k = 1 - fade_step / FADE_STEPS
-        pal = [_fg(MAUVE, k * i / (LEVELS - 1)) for i in range(LEVELS)]
-        pal.append(_fg(HEAD, k))
+        pal = []
+        for name in ACC_NAMES:
+            pal += [_fg(ACCENTS[name], k * i / (LEVELS - 1)) for i in range(LEVELS)]
+        pal += [_fg(_whiten(ACCENTS[n]), k) for n in ACC_NAMES]
         pal.append(_fg(TEXT, k))
+        for bank in (BANK_PROG, BANK_STAGE, BANK_HEAT, BANK_GAL):
+            for rgb in bank:
+                pal += [_fg(rgb, k * i / (LEVELS - 1)) for i in range(LEVELS)]
+                pal.append(_fg(_whiten(rgb), k))
         _palettes[fade_step] = pal
     return _palettes[fade_step]
 
 
+def lv(i):
+    """Brightness rank of a colour index (heads and text beat every ramp step)."""
+    if i < IDX_HEAD:
+        return i & 15
+    if i <= IDX_TEXT:
+        return 99
+    l = (i - PBASE) % BW
+    return 99 if l == LEVELS else l
+
+
 TRAIL_IDX = [round((REST + (1 - REST) * max(0.0, 1 - k / TRAIL)) * (LEVELS - 1)) for k in range(TRAIL + 1)]
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+TAU = 2 * math.pi
+# braille glyphs grouped by how many dots they have: density = brightness for the smooth styles
+DENS = [[] for _ in range(9)]
+for _b in range(256):
+    DENS[bin(_b).count("1")].append(chr(0x2800 + _b))
+DENS_N = [len(x) for x in DENS]
 
 
-class Rain:
-    N = 1000  # per-column constants, indexed by column % N
+class Scene:
+    """Everything a renderer needs for one frame (also what is streamed to the other monitors)."""
+    __slots__ = ("p", "s", "t", "h", "f", "acc", "en", "idle", "ev", "tag", "sp")
+
+    def __init__(self, p=0.0, s="", t=0.0, h=1.0, f=0.0, acc=0, en=0.0, idle=0.0, ev=(), tag="", sp=0.0):
+        self.p, self.s, self.t, self.h, self.f = p, s, t, h, f
+        self.acc, self.en, self.idle, self.ev, self.tag, self.sp = acc, en, idle, list(ev), tag, sp
+
+    def to_json(self, style):
+        return {"p": self.p, "s": self.s, "t": self.t, "h": self.h, "f": self.f,
+                "a": self.acc, "e": self.en, "i": self.idle, "v": self.ev[:8], "y": style, "g": self.tag, "q": self.sp}
+
+    @classmethod
+    def from_json(cls, d):
+        return cls(d["p"], d["s"], d["t"], d["h"], d["f"], d.get("a", 0), d.get("e", 0.0), d.get("i", 0.0),
+                   d.get("v", ()), d.get("g", ""), d.get("q", 0.0))
+
+
+class Renderer:
+    """Shared plumbing: terminal size, glyph flicker, the breathing text window, final output."""
+    FPS = 24
 
     def __init__(self):
-        rnd = random.random
         self.cols = self.rows = 0
-        self.stagger = [rnd() for _ in range(self.N)]
-        self.wob_w = [0.8 + rnd() * 1.8 for _ in range(self.N)]
-        self.wob_ph = [(rnd() * 6.3, rnd() * 6.3) for _ in range(self.N)]
-        self.pulse_v = [5 + rnd() * 12 for _ in range(self.N)]
-        self.pulse_ph = [(rnd() * 100, rnd() * 100) for _ in range(self.N)]
         self.glyphs = []
         self.hw = None
 
-    def _resize(self, cols, rows):
-        self.cols, self.rows = cols, rows
-        self.glyphs = [[random.randrange(256) for _ in range(cols)] for _ in range(rows)]
+    def on_resize(self, cols, rows):
+        pass
 
-    def frame(self, p, status, t, hole=1.0, fade=0.0):
-        """p: 0..1 progress. hole: 1 = open window for the text, 0 = closed. fade: 0..1 to black."""
+    def prep(self, sc):
         cols, rows = shutil.get_terminal_size((80, 24))
         if (cols, rows) != (self.cols, self.rows):
-            self._resize(cols, rows)
-
+            self.cols, self.rows = cols, rows
+            self.glyphs = [[random.randrange(256) for _ in range(cols)] for _ in range(rows)]
+            self.on_resize(cols, rows)
         for _ in range(int(cols * rows * GLITCH)):
             self.glyphs[random.randrange(rows)][random.randrange(cols)] = random.randrange(256)
-
         # Half-width of the open window, eased so the edges breathe instead of jumping when the
         # status text changes length.
-        want = min(cols / 2 - 3, max(20.0, (len(status) + 2) / 2 + 8))
+        want = min(cols / 2 - 3, max(20.0, (len(sc.s) + 2) / 2 + 8))
         self.hw = want if self.hw is None else self.hw + (want - self.hw) * 0.12
+        return cols, rows
 
-        chars = [[" "] * cols for _ in range(rows)]
-        colors = [[-1] * cols for _ in range(rows)]
-        started = p > 0.001
-        mid = rows // 2
-        amp = 2.2 * (0.15 + 0.85 * hole)  # how ragged the fronts are, in rows
+    FADE_SECS = 0.8  # how long the final fade to black lasts
+
+    def soft(self, sc, cols, rows, wide=1.1, pad=3.0, rs=5.5):
+        """Squared, normalised distance from the status text per column and per row, plus how strong
+        the effect is (1 = open, 0 = closing): content fades and thins out towards the text instead of
+        being cut away with a hard edge."""
+        hw = self.hw * wide + pad
+        ax = [((c + 0.5 - cols / 2) / hw) ** 2 for c in range(cols)]
+        ay = [((r + 0.5 - rows / 2) / rs) ** 2 for r in range(rows)]
+        return ax, ay, sc.h
+
+    def hole_rows(self, cols, hole):
+        """Per column: half-height of the football-shaped window for the text (0 = closed)."""
         hw_eff = self.hw * hole
-
+        out = [0.0] * cols
+        if hw_eff < 1:
+            return out
         for c in range(cols):
-            ci = c % self.N
-            # football-shaped window: tall in the middle columns, closing to nothing at its tips
             dx = abs(c + 0.5 - cols / 2)
-            lens = math.sqrt(1 - (dx / hw_eff) ** 2) if (hw_eff >= 1 and dx < hw_eff) else 0.0
-            h = (HOLE_ROWS + 0.5) * hole * lens
-            # columns start at very different times, so the fronts never line up
-            x = min(1.0, max(0.0, (p - self.stagger[ci] * 0.5) / 0.5))
-            if not started:
-                continue
-            for side, total in ((0, mid), (1, rows - mid)):
-                # how far in from this edge the rain has to travel in this column
-                F = total - h + 2 * (1 - min(1.0, h / 0.75)) + 3 * (1 - hole)
-                wob = amp * math.sin(t * self.wob_w[ci] + self.wob_ph[ci][side])
-                d = max(1, min(rows, round(1 + (F - 1) * x + wob)))
-                pos = (t * self.pulse_v[ci] + self.pulse_ph[ci][side]) % (d + 14)
-                for r in range(d):
-                    row = r if side == 0 else rows - 1 - r
-                    front = d - 1 - r
-                    if front == 0:
-                        idx = IDX_HEAD
-                        g = random.randrange(256)
-                    else:
-                        idx = TRAIL_IDX[min(front, TRAIL)]
-                        g = self.glyphs[row][c]
-                    k = pos - r
-                    if 0 <= k < PULSE_LEN:  # a bright streak sliding towards the front
-                        boost = round((1 - k / PULSE_LEN) * (LEVELS - 1))
-                        if k < 1.5:
-                            idx = IDX_HEAD
-                        elif idx != IDX_HEAD:
-                            idx = max(idx, boost)
-                    # Where the top and bottom streams overlap, keep the brighter of the two, so
-                    # neither side overwrites the other and the closing stays symmetric.
-                    if idx >= colors[row][c]:
-                        chars[row][c] = chr(0x2800 + g)
-                        colors[row][c] = idx
-                if random.random() < 0.06:  # a spark just ahead of the front
-                    r = d + random.randrange(0, 4)
-                    if r < rows:
-                        row = r if side == 0 else rows - 1 - r
-                        if colors[row][c] == -1:
-                            chars[row][c] = chr(0x2800 + random.randrange(256))
-                            colors[row][c] = 3
+            if dx < hw_eff:
+                out[c] = (HOLE_ROWS + 0.5) * hole * math.sqrt(1 - (dx / hw_eff) ** 2)
+        return out
 
-        # status text in the middle of the window; the closing rain covers it from the edges
-        text = f" {status} "[: max(0, cols - 2)]
+    def finish(self, chars, colors, sc, fade=None):
+        cols, rows = self.cols, self.rows
+        mid = rows // 2
+        # status text in the middle of the window; the closing effect covers it from the edges
+        text = f" {sc.s} "[: max(0, cols - 2)]
         start = max(0, (cols - len(text)) // 2)
         for i, ch in enumerate(text):
-            if hole >= 0.999 or colors[mid][start + i] == -1:  # text wins, until the rain closes in
+            if sc.h >= 0.999 or colors[mid][start + i] == -1:  # text wins, until the effect closes in
                 chars[mid][start + i] = ch
                 colors[mid][start + i] = IDX_TEXT
-
-        pal = palette(min(FADE_STEPS, round(fade * FADE_STEPS)))
+        if sc.tag:  # which style this is (demos), small and dim in the bottom-right corner
+            tag = f" {sc.tag} "[: max(0, cols - 2)]
+            for i, ch in enumerate(tag):
+                chars[rows - 1][cols - len(tag) - 1 + i] = ch
+                colors[rows - 1][cols - len(tag) - 1 + i] = 7
+        pal = palette(min(FADE_STEPS, round((sc.f if fade is None else fade) * FADE_STEPS)))
         out = ["\x1b[H"]
         for r in range(rows):
             cur = -2
@@ -441,6 +628,1214 @@ class Rain:
             if r < rows - 1:
                 out.append("\r\n")
         return "".join(out)
+
+
+# =========================================================================== style 1: rain
+class Rain(Renderer):
+    """Braille rain pouring in from the top and bottom edges. Events (a package downloaded, a build
+    step, ...) send bright comets down the columns that splash along the front; quiet stretches get
+    a shimmer sweeping across the fronts and livelier edges; the fronts take on the stage's accent."""
+    N = 1000  # per-column constants, indexed by column % N
+
+    def __init__(self):
+        super().__init__()
+        rnd = random.random
+        self.stagger = [rnd() for _ in range(self.N)]
+        self.wob_w = [0.8 + rnd() * 1.8 for _ in range(self.N)]
+        self.wob_ph = [(rnd() * 6.3, rnd() * 6.3) for _ in range(self.N)]
+        self.pulse_v = [5 + rnd() * 12 for _ in range(self.N)]
+        self.pulse_ph = [(rnd() * 100, rnd() * 100) for _ in range(self.N)]
+        self.col_acc = [None] * self.N  # accent per column; switches column by column so stage changes ripple in
+        self.comets = []  # [col, side, t0, speed, accent]
+        self.splashes = []  # (col, side, t0, accent)
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t, hole = sc.p, sc.t, sc.h
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        started = p > 0.001
+        mid = rows // 2
+        idle_f = min(1.0, sc.idle / 4.0)
+        amp = 2.2 * (0.15 + 0.85 * hole) * (1 + 0.8 * idle_f)  # ragged fronts, more so when quiet
+        hw_eff = self.hw * hole
+        fronts = ([0] * cols, [0] * cols)
+        cx = (t * 26) % (cols + 80) - 40  # the shimmer sweeping across the fronts
+        shim = 0.30 + 0.70 * idle_f
+
+        for _ in sc.ev[:6]:
+            self.comets.append([random.randrange(cols), random.randrange(2), t, 40 + random.random() * 30, sc.acc])
+        del self.comets[:-24]
+
+        def put(row, c, idx, ch):
+            cur = colors[row][c]
+            if cur == -1 or lv(idx) >= lv(cur):
+                chars[row][c] = ch
+                colors[row][c] = idx
+
+        for c in range(cols):
+            ci = c % self.N
+            if self.col_acc[ci] is None:
+                self.col_acc[ci] = sc.acc
+            elif self.col_acc[ci] != sc.acc and random.random() < 0.08:
+                self.col_acc[ci] = sc.acc
+            a = self.col_acc[ci]
+            ab = a * LEVELS
+            boost = int(math.exp(-(((c - cx) / 9.0) ** 2)) * shim * 6)
+            # football-shaped window: tall in the middle columns, closing to nothing at its tips
+            dx = abs(c + 0.5 - cols / 2)
+            lens = math.sqrt(1 - (dx / hw_eff) ** 2) if (hw_eff >= 1 and dx < hw_eff) else 0.0
+            h = (HOLE_ROWS + 0.5) * hole * lens
+            # columns start at very different times, so the fronts never line up
+            x = min(1.0, max(0.0, (p - self.stagger[ci] * 0.5) / 0.5))
+            if not started:
+                continue
+            for side, total in ((0, mid), (1, rows - mid)):
+                # how far in from this edge the rain has to travel in this column
+                F = total - h + 2 * (1 - min(1.0, h / 0.75)) + 3 * (1 - hole)
+                wob = amp * math.sin(t * self.wob_w[ci] + self.wob_ph[ci][side])
+                d = max(1, min(rows, round(1 + (F - 1) * x + wob)))
+                fronts[side][c] = d
+                pos = (t * self.pulse_v[ci] + self.pulse_ph[ci][side]) % (d + 14)
+                for r in range(d):
+                    row = r if side == 0 else rows - 1 - r
+                    front = d - 1 - r
+                    if front == 0:
+                        idx = IDX_HEAD + a
+                        g = random.randrange(256)
+                    else:
+                        base = TRAIL_IDX[min(front, TRAIL)]
+                        if front <= TRAIL:  # the bright trail wears the accent, and the shimmer lifts it
+                            idx = ab + min(15, base + boost)
+                        else:
+                            idx = base
+                        g = self.glyphs[row][c]
+                    k = pos - r
+                    if 0 <= k < PULSE_LEN:  # a bright streak sliding towards the front
+                        pb = round((1 - k / PULSE_LEN) * (LEVELS - 1))
+                        if k < 1.5:
+                            idx = IDX_HEAD + a
+                        elif idx < IDX_HEAD and pb > (idx & 15):
+                            idx = ab + pb
+                    put(row, c, idx, chr(0x2800 + g))
+                if random.random() < 0.06:  # a spark just ahead of the front
+                    r = d + random.randrange(0, 4)
+                    if r < rows:
+                        row = r if side == 0 else rows - 1 - r
+                        if colors[row][c] == -1:
+                            chars[row][c] = chr(0x2800 + random.randrange(256))
+                            colors[row][c] = ab + 3
+
+        # comets: bright streaks that fall through the poured rain and splash along its front
+        live = []
+        for cm in self.comets:
+            c0, side, t0, v, a = cm
+            y = (t - t0) * v
+            d = fronts[side][c0] if c0 < cols else 0
+            if d == 0 or y >= d - 1:
+                if d:
+                    self.splashes.append((c0, side, t, a))
+                continue
+            live.append(cm)
+            for k in range(8):
+                r = int(y) - k
+                if 0 <= r < d:
+                    row = r if side == 0 else rows - 1 - r
+                    put(row, c0, IDX_HEAD + a if k == 0 else a * LEVELS + max(4, 15 - 2 * k),
+                        chr(0x2800 + random.randrange(256)))
+        self.comets = live
+        spl = []
+        for sp in self.splashes:
+            c0, side, t0, a = sp
+            age = t - t0
+            if age > 0.75 or c0 >= cols:
+                continue
+            spl.append(sp)
+            w = int(age * 38)
+            lvl = round((1 - age / 0.75) * 15)
+            for cc in {c0 - w, c0 + w}:
+                if 0 <= cc < cols and fronts[side][cc]:
+                    d = fronts[side][cc]
+                    for r in (d - 1, d - 2, d):
+                        if 0 <= r < rows:
+                            row = r if side == 0 else rows - 1 - r
+                            put(row, cc, a * LEVELS + max(3, lvl - (d - 1 - r) * 3 if r < d else lvl - 5),
+                                chr(0x2800 + random.randrange(256)))
+        self.splashes = spl
+        return self.finish(chars, colors, sc)
+
+
+# =========================================================================== style 2: tide
+class Tide(Renderer):
+    """Layered waves rise from the bottom as the update progresses. Events drop into the water and
+    send ripples across it; bubbles keep rising whatever is going on, more of them when it is busy;
+    the swell grows when the update goes quiet. The water fades and thins out towards the status
+    text instead of being cut away. Colour is PROGRESS: the water is one hue that slides smoothly
+    along the progress gradient (lavender at the start, mauve when done)."""
+
+    def __init__(self):
+        super().__init__()
+        self.ripples = []  # (col, t0, amplitude)
+        self.drops = []  # [col, y, vy]
+        self.bubbles = []  # [col, y, vy, phase]
+        self.spray = []  # [x, y, vx, vy]
+        self.last_t = None
+        self.EXP = [math.exp(-i / 4 * 0.55) for i in range(64)]  # tight glow right under the surface
+        self.EXP2 = [math.exp(-i / 4 / 8) for i in range(64)]  # broad light fading with depth
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        dt = 0.04 if self.last_t is None else max(0.0, min(0.25, t - self.last_t))
+        self.last_t = t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        idle_f = min(1.0, sc.idle / 4.0)
+        swell = 0.8 + 0.9 * idle_f + 0.7 * sc.en
+        H = 0.7 + p * (rows + 5.0)  # surface height in rows from the bottom
+        cb = PBASE + min(63, int(p * 63 + 0.5)) * BW  # colour base: one hue for the whole water
+        ax, ay, kk = self.soft(sc, cols, rows)
+        rnd = random.random
+
+        def att(row, c):
+            return 1.0 - kk * (1.0 - SOFT[min(63, int((ax[c] + ay[row]) * 20))])
+
+        def vis(row, c):
+            a = att(row, c)
+            return a >= 1.0 or rnd() < a
+
+        for _ in sc.ev[:5]:
+            self.drops.append([random.randrange(cols), rows + 1.0, 0.0])
+        del self.drops[:-16]
+        if rnd() < (2.5 + 7 * sc.en + 4 * idle_f) * dt and p > 0.003:
+            self.bubbles.append([random.randrange(cols), 0.0, 5 + rnd() * 6, rnd() * 6.3])
+
+        rp = [0.0] * cols
+        keep = []
+        for rpl in self.ripples:
+            c0, t0, a = rpl
+            age = t - t0
+            if age > 4.5:
+                continue
+            keep.append(rpl)
+            dec = a * math.exp(-age * 0.9)
+            for c in range(max(0, c0 - 48), min(cols, c0 + 49)):
+                d = abs(c - c0)
+                rp[c] += dec * math.cos(d * 0.55 - age * 9) * math.exp(-d / 16)
+        self.ripples = keep[-12:]
+
+        sf = [0.0] * cols
+        sin = math.sin
+        EXP, EXP2 = self.EXP, self.EXP2
+        BR = (0.42, 0.68, 1.0)
+        for c in range(cols):
+            s_f = H + swell * (0.55 * sin(c * 0.11 + t * 1.1) + 0.25 * sin(c * 0.23 - t * 1.7 + 1.3)) + rp[c]
+            s_m = H + 1.5 + swell * (0.6 * sin(c * 0.09 - t * 0.9 + 0.7) + 0.3 * sin(c * 0.19 + t * 1.3)) + rp[c] * 0.6
+            s_b = H + 3.2 + swell * (0.7 * sin(c * 0.05 + t * 0.6 + 2.1) + 0.25 * sin(c * 0.17 - t * 0.8 + 2.6)) + rp[c] * 0.3
+            sf[c] = s_f
+            ymax = min(rows, int(max(s_f, s_m, s_b)) + 2)
+            for y in range(ymax):
+                row = rows - 1 - y
+                a_ = att(row, c)
+                if a_ < 1.0 and (a_ < 0.03 or rnd() > a_):  # thins out towards the text
+                    continue
+                if s_f > y:
+                    L, top = 2, s_f
+                elif s_m > y:
+                    L, top = 1, s_m
+                elif s_b > y:
+                    L, top = 0, s_b
+                else:
+                    continue
+                depth = top - y - 0.5
+                cov = min(1.0, top - y)  # the surface cell is only partly filled: smooth crests
+                di = min(63, int(depth * 4)) if depth > 0 else 0
+                lvl = BR[L] * (0.40 + 0.34 * EXP2[di] + 0.26 * EXP[di])
+                lvl *= 1 + 0.26 * sin(y * 0.9 + c * 0.17 - t * 1.4)
+                lvl *= cov
+                if a_ < 1.0:
+                    lvl *= 0.3 + 0.7 * a_
+                if lvl <= 0.06:
+                    continue
+                k = max(1, min(8, int(lvl * 8 + 0.5)))
+                chars[row][c] = DENS[k][self.glyphs[row][c] % DENS_N[k]]
+                li = min(15, int(lvl * 15 + 0.5))
+                colors[row][c] = cb + min(15, li + (3 if depth < 1.0 else 1)) if (L == 2 and depth < 2.5) else cb + li
+            if rnd() < 0.10:  # foam sparkle riding on the crest
+                y = int(s_f)
+                row = rows - 1 - y
+                if 0 <= row < rows and vis(row, c):
+                    chars[row][c] = DENS[2][random.randrange(DENS_N[2])]
+                    colors[row][c] = cb + 11
+            for j in range(1, 5):  # mist hanging just above the water, thicker when busy
+                if rnd() < 0.16 * (1 - j / 5) * (0.6 + sc.en):
+                    row = rows - 1 - (int(s_f) + j)
+                    if 0 <= row < rows and colors[row][c] == -1 and vis(row, c):
+                        chars[row][c] = DENS[1][random.randrange(DENS_N[1])]
+                        colors[row][c] = cb + 7 - j
+
+        def plot(x, y, idx, ch):
+            c, row = int(x), rows - 1 - int(y)
+            if 0 <= c < cols and 0 <= row < rows and vis(row, c):
+                chars[row][c] = ch
+                colors[row][c] = idx
+
+        live = []
+        for dr in self.drops:
+            c0, y, vy = dr
+            vy += 75 * dt
+            y -= vy * dt
+            dr[1], dr[2] = y, vy
+            if c0 >= cols:
+                continue
+            if y <= sf[c0]:
+                self.ripples.append((c0, t, 2.0))
+                for _ in range(4):
+                    self.spray.append([c0, sf[c0], random.uniform(-12, 12), random.uniform(10, 20)])
+                continue
+            live.append(dr)
+            for k in range(4):
+                plot(c0, y + k * 0.9, cb + 16 if k == 0 else cb + 13 - 3 * k, DENS[3][random.randrange(DENS_N[3])])
+        self.drops = live
+        sp_live = []
+        for s in self.spray:
+            s[0] += s[2] * dt
+            s[1] += s[3] * dt
+            s[3] -= 60 * dt
+            c = int(s[0])
+            if 0 <= c < cols and s[1] > sf[c]:
+                sp_live.append(s)
+                plot(s[0], s[1], cb + 12, DENS[2][random.randrange(DENS_N[2])])
+        self.spray = sp_live[-40:]
+        b_live = []
+        for b in self.bubbles:
+            b[1] += b[2] * dt
+            c = int(b[0] + 0.8 * sin(b[1] * 0.7 + b[3]))
+            if not (0 <= c < cols):
+                continue
+            if b[1] >= sf[c]:
+                if rnd() < 0.5:
+                    self.ripples.append((c, t, 0.45))
+                continue
+            b_live.append(b)
+            plot(c, b[1], cb + 16, DENS[2][random.randrange(DENS_N[2])])
+        self.bubbles = b_live[-60:]
+        return self.finish(chars, colors, sc)
+
+
+# =========================================================================== style 3: sonar
+class Sonar(Renderer):
+    """Rings spread outward from the status text and fade out around it; progress is how far the lit
+    disc has grown. A radar beam sweeps round the whole time. Every package that is downloaded or
+    installed is a contact (blip) on the radar, at a spot fixed by its name and drawn bigger the bigger
+    the package is; blips light up as the beam passes over them and fade until the next pass. Rings only
+    go out for stage changes and big packages, and each travels all the way to the edge. Colour is
+    STAGE: every ping and blip keeps the stage colour it was born in."""
+    FPS = 22
+    ABINS = 180
+    LAM = 5.5  # ring spacing, in row units
+    LUT_N = 256
+
+    def __init__(self):
+        super().__init__()
+        self.rings = []  # (t0, strength, accent)
+        self.blips = []  # [theta, radius, accent, t_born, t_hit or None, size class 0..2]
+        self.last_ring = -9.0
+        self.last_t = None
+        self.lut = [0.5 + 0.5 * math.cos(TAU * i / self.LUT_N) for i in range(self.LUT_N)]
+
+    def on_resize(self, cols, rows):
+        self.rbin, self.abin = [], []
+        top = 0
+        for r in range(rows):
+            dy = r + 0.5 - rows / 2
+            rr, aa = [], []
+            for c in range(cols):
+                dx = (c + 0.5 - cols / 2) * 0.5  # a cell is about twice as tall as it is wide
+                rr.append(int(math.hypot(dx, dy) * 4))
+                aa.append(int((math.atan2(dy, dx) + math.pi) / TAU * self.ABINS) % self.ABINS)
+            top = max(top, max(rr))
+            self.rbin.append(rr)
+            self.abin.append(aa)
+        self.nb = top + 2
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        dt = 0.04 if self.last_t is None else max(0.0, min(0.25, t - self.last_t))
+        self.last_t = t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        nb, acc = self.nb, sc.acc
+        ax, ay, kk = self.soft(sc, cols, rows)
+        rnd = random.random
+
+        rmax = nb / 4
+        rp = 5.0 + p * rmax  # radius of the lit disc, in row units
+        SPEED = 15.0  # how fast a ring travels, in row units per second
+        new_blips = 0
+        for e in sc.ev[:12]:
+            kind, _, rest = e.partition("|")
+            name, _, size = rest.partition("|")
+            size = int(size) if size.isdigit() else 0
+            big = size >= 20e6 or kind not in ("dl", "inst", "check", "hook", "build", "built")
+            if name and new_blips < 6:  # a package: a contact at a spot fixed by its name, sized by the package
+                h = zlib.crc32(name.encode())
+                self.blips.append([(h % 3600) / 3600 * TAU - math.pi, rp * (0.18 + 0.78 * ((h >> 12) % 1000) / 1000),
+                                   acc, t, None, 0 if size < 1e6 else 1 if size < 20e6 else 2])
+                new_blips += 1
+            elif not name and new_blips < 6:
+                self.blips.append([random.uniform(-math.pi, math.pi), random.uniform(0.25, 0.97) * rp, acc, t, None, 1])
+                new_blips += 1
+            if (kind == "stage" or big) and t - self.last_ring > 0.6:  # rings are rationed, so each can finish its trip
+                self.rings.append((t, 1.0 if kind == "stage" else 0.8, acc))
+                self.last_ring = t
+        if "stage" in sc.ev:
+            self.rings.append((t + 0.35, 1.0, acc))
+        if rnd() < (0.30 + 0.8 * min(1.0, sc.idle / 4.0)) * dt and p > 0.02:  # the odd stray contact
+            self.blips.append([random.uniform(-math.pi, math.pi), random.uniform(0.25, 0.97) * rp, acc, t, None, 1])
+        self.rings = [rg for rg in self.rings if (t - rg[0]) * SPEED < rmax + 3][-30:]  # until it reaches the edge
+        self.blips = [b for b in self.blips if t - b[3] < 40][-70:]
+
+        pr = [-1.0] * nb
+        pc = [0] * nb
+        lut, ln = self.lut, self.LUT_N
+        ph = t * 0.33
+        for b in range(nb):
+            r = (b + 0.5) / 4
+            if r > rp:
+                break
+            ring = lut[int((r / self.LAM - ph) * ln) % ln]
+            v = 0.18 + 0.46 * ring ** 3
+            e = rp - r
+            if e < 1.3:  # bright leading edge of the lit disc
+                v += 0.55 * (1 - e / 1.3) ** 1.5
+            pr[b] = v
+        for t0, s, a in self.rings:
+            age = t - t0
+            if age < 0:
+                continue
+            rr = age * SPEED
+            amp = s * max(0.0, 1 - rr / (rmax * 1.15))  # fades with distance, not time
+            for b in range(max(0, int((rr - 1.3) * 4)), min(nb, int((rr + 1.3) * 4) + 1)):
+                if pr[b] >= 0:
+                    v = amp * (1 - abs((b + 0.5) / 4 - rr) / 1.3)
+                    if v > 0:
+                        pr[b] += v
+                        if v > 0.2:
+                            pc[b] = a
+        beam = ((t * 1.15 + math.pi) % TAU) - math.pi
+        ab = self.ABINS
+        pa = [0.0] * ab
+        for i in range(ab):
+            th = (i + 0.5) / ab * TAU - math.pi
+            d = (beam - th) % TAU
+            if d < 1.7:  # a soft trail behind a thin bright line
+                pa[i] = 0.42 * (1 - d / 1.7) ** 3 + (0.3 if d < 0.07 else 0.0)
+
+        for r in range(rows):
+            rrow, arow, grow = self.rbin[r], self.abin[r], self.glyphs[r]
+            crow, kcol = chars[r], colors[r]
+            ayr = ay[r]
+            for c in range(cols):
+                b = rrow[c]
+                v = pr[b]
+                if v < 0:
+                    continue
+                d2 = ax[c] + ayr
+                if d2 < 2.2:  # fade out and thin out around the status text
+                    a_ = 1.0 - kk * (1.0 - SOFT[int(d2 * 20)])
+                    if a_ < 1.0:
+                        if rnd() > a_:
+                            continue
+                        v *= 0.3 + 0.7 * a_
+                s = pa[arow[c]]
+                v += s
+                if v > 1.0:
+                    v = 1.0
+                k = int(v * 8 + 0.5)
+                if k == 0:
+                    continue
+                crow[c] = DENS[k][grow[c] % DENS_N[k]]
+                a = pc[b] or (acc if s > 0.3 else 0)
+                kcol[c] = IDX_HEAD + a if v > 0.97 else a * LEVELS + int(v * 15 + 0.5)
+
+        # blips: lit by the beam as it sweeps over them, then fading until the next pass
+        for bl in self.blips:
+            th, r, a, tb, th_hit, cls = bl
+            if r > rp:
+                continue
+            if ((beam - th) % TAU) < 0.14 and (th_hit is None or t - th_hit > 1.5):
+                bl[4] = th_hit = t
+            if th_hit is None:
+                continue
+            age = t - th_hit
+            lvl = max(0.0, 1 - age / 3.2) ** 1.4
+            if lvl < 0.06:
+                continue
+            c = int(cols / 2 + r * math.cos(th) * 2 - 0.5)
+            row = int(rows / 2 + r * math.sin(th) - 0.5)
+            if not (0 <= c < cols and 0 <= row < rows):
+                continue
+            if att_vis(ax, ay, kk, row, c) < 0.5:
+                continue
+            shape = ((0, 0, 5, 1.0),) if cls == 0 else \
+                ((0, 0, 8, 1.0), (-1, 0, 3, 0.55), (1, 0, 3, 0.55), (0, -1, 2, 0.4), (0, 1, 2, 0.4)) if cls == 1 else \
+                ((0, 0, 8, 1.0), (-1, 0, 7, 0.8), (1, 0, 7, 0.8), (0, -1, 6, 0.7), (0, 1, 6, 0.7),
+                 (-2, 0, 3, 0.5), (2, 0, 3, 0.5), (-1, -1, 3, 0.5), (1, -1, 3, 0.5), (-1, 1, 3, 0.5), (1, 1, 3, 0.5))
+            for dc, dr, kd, f in shape:
+                cc, rr = c + dc, row + dr
+                if 0 <= cc < cols and 0 <= rr < rows:
+                    chars[rr][cc] = DENS[kd][self.glyphs[rr][cc] % DENS_N[kd]]
+                    colors[rr][cc] = (IDX_HEAD + a) if (f == 1.0 and age < 0.5) else a * LEVELS + max(3, int(lvl * f * 15))
+        return self.finish(chars, colors, sc)
+
+
+def att_vis(ax, ay, kk, row, c):
+    return 1.0 - kk * (1.0 - SOFT[min(63, int((ax[c] + ay[row]) * 20))])
+
+
+# =========================================================================== braille dot canvas
+BRAILLE = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+FIXED_COL = [(a * LEVELS, IDX_HEAD + a) for a in range(NACC)]  # (ramp base, head index) of each fixed accent
+
+
+class Dots:
+    """A canvas of individual braille dots (2 wide x 4 tall per cell). Each cell remembers the
+    brightest dot's level and colour, given as a (ramp base, head index) pair."""
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        n = cols * rows
+        self.mask = [0] * n
+        self.lv = [0.0] * n
+        self.col = [None] * n
+
+    def plot(self, x, y, lvl, col):
+        ix, iy = int(x), int(y)
+        if ix < 0 or iy < 0 or ix >= self.cols * 2 or iy >= self.rows * 4:
+            return
+        i = (iy >> 2) * self.cols + (ix >> 1)
+        self.mask[i] |= BRAILLE[iy & 3][ix & 1]
+        if lvl >= self.lv[i]:
+            self.lv[i] = lvl
+            self.col[i] = col
+
+    def line(self, x0, y0, x1, y1, lvl, col, step=1.0):
+        n = int(max(abs(x1 - x0), abs(y1 - y0)) / step) + 1
+        for s in range(n + 1):
+            f = s / n
+            self.plot(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, lvl, col)
+
+    def emit(self, chars, colors, hh, mid):
+        cols = self.cols
+        mask, lvs, cl = self.mask, self.lv, self.col
+        for r in range(self.rows):
+            base, off, crow, krow = r * cols, abs(r - mid), chars[r], colors[r]
+            for c in range(cols):
+                m = mask[base + c]
+                if m and off >= hh[c]:
+                    l = lvs[base + c]
+                    rb, hd = cl[base + c]
+                    crow[c] = chr(0x2800 + m)
+                    krow[c] = hd if l >= 1.0 else rb + min(15, int(l * 15 + 0.5))
+
+
+def _emit_soft(self, chars, colors, ax, ay, kk, dissolve=True, mindim=0.0):
+    """Like emit(), but content fades towards the status text instead of being cut away: with
+    dissolve it thins out and dims, without it it only dims (never below mindim)."""
+    cols = self.cols
+    mask, lvs, cl = self.mask, self.lv, self.col
+    rnd = random.random
+    for r in range(self.rows):
+        base, ayr, crow, krow = r * cols, ay[r], chars[r], colors[r]
+        for c in range(cols):
+            m = mask[base + c]
+            if not m:
+                continue
+            l = lvs[base + c]
+            d2 = ax[c] + ayr
+            if d2 < 3.15:
+                a_ = 1.0 - kk * (1.0 - SOFT[int(d2 * 20)])
+                if a_ < 1.0:
+                    if dissolve:
+                        if a_ < 0.03 or rnd() > a_:
+                            continue
+                        l *= 0.3 + 0.7 * a_
+                    else:
+                        l *= mindim + (1 - mindim) * a_
+            rb, hd = cl[base + c]
+            crow[c] = chr(0x2800 + m)
+            krow[c] = hd if l >= 1.0 else rb + min(15, int(l * 15 + 0.5))
+
+
+Dots.emit_soft = _emit_soft
+
+
+# =========================================================================== style 5: scope
+class Scope(Renderer):
+    """An oscilloscope with phosphor afterglow. One trace is switched on per slice of progress, top to
+    bottom, so the stack reads like a timeline; each new trace is drawn in from the left by a bright
+    spot while it swells up from a flat line. Colour is STAGE: each trace keeps the stage colour it
+    was born in. Events fire a pulse along the traces; the whole thing swings harder when busy."""
+    FPS = 20
+
+    def __init__(self):
+        super().__init__()
+        self.tacc = []
+        self.birth = []
+        self.pulses = []  # [x0, t0, speed]
+
+    def on_resize(self, cols, rows):
+        self.keep = Dots(cols, rows)
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        mid = rows // 2
+        hh = self.hole_rows(cols, sc.h)
+        cur = Dots(cols, rows)
+        ntr = max(3, min(rows // 2, 40))
+        spacing = rows * 4 / ntr
+        k_on = min(ntr, int(p * ntr) + 1)
+        del self.tacc[k_on:]
+        del self.birth[k_on:]
+        while len(self.tacc) < k_on:
+            self.tacc.append(sc.acc)
+            self.birth.append(t if len(self.tacc) > 1 or p > 0.02 else t - 5)  # the first trace is just there
+        for _ in sc.ev[:3]:
+            self.pulses.append([random.uniform(0, cols * 2), t, random.choice((-1, 1)) * random.uniform(90, 160)])
+        self.pulses = [q for q in self.pulses if t - q[1] < 4][-8:]
+        amp0 = spacing * 0.46 * (0.55 + 0.45 * min(1.0, sc.en * 1.3 + 0.15 + 0.25 * min(1.0, sc.idle / 4.0)))
+        sin, exp = math.sin, math.exp
+        W2 = cols * 2
+        for k in range(k_on):
+            y0, ph, col = (k + 0.5) * spacing, k * 1.7, FIXED_COL[self.tacc[k]]
+            age = t - self.birth[k]
+            reveal = min(float(W2), age * W2 / 1.2)  # drawn in from the left, ~1.2 s end to end
+            grow = min(1.0, age / 0.9)
+            grow = grow * grow * (3 - 2 * grow)  # swells up from a flat line
+            amp = amp0 * grow
+            lvl = 1.0 if k == k_on - 1 else 0.93
+            prev = None
+            for x in range(0, W2 + 1, 3):
+                if x > reveal:
+                    break
+                xx = x * 0.06
+                v = 0.55 * sin(xx * 1.3 + t * 2.1 + ph) + 0.35 * sin(xx * 0.47 - t * 1.3 + ph * 0.6) + 0.12 * sin(xx * 3.1 + t * 4.0)
+                for x0, t0, sp in self.pulses:
+                    d = x - (x0 + sp * (t - t0))
+                    if -40 < d < 40:
+                        v += 1.1 * exp(-(d / 7) ** 2) * sin(d * 0.9) * exp(-(t - t0) * 0.6)
+                y = y0 + v * amp
+                if prev is not None:
+                    cur.line(x - 3, prev, x, y, lvl, col)
+                    cur.line(x - 3, prev + 1, x, y + 1, lvl * 0.85, col)
+                prev = y
+            if reveal < W2 and prev is not None:  # the bright spot drawing the trace in
+                for dy in (-1, 0, 1, 2):
+                    cur.plot(reveal, prev + dy, 1.0, col)
+                    cur.plot(reveal + 1, prev + dy, 1.0, col)
+        keep = self.keep
+        for i in range(cols * rows):  # phosphor: redrawn cells snap bright, the rest fade
+            if cur.mask[i]:
+                keep.mask[i], keep.lv[i], keep.col[i] = cur.mask[i], cur.lv[i], cur.col[i]
+            elif keep.mask[i]:
+                keep.lv[i] *= 0.80
+                if keep.lv[i] < 0.07:
+                    keep.mask[i] = 0
+        ax, ay, kk = self.soft(sc, cols, rows, 0.9, 2.0, 4.0)
+        keep.emit_soft(chars, colors, ax, ay, kk, False, 0.4)  # the traces run right up to the text, a little darker
+        return self.finish(chars, colors, sc)
+
+
+# =========================================================================== style 6: aurora
+class Aurora(Renderer):
+    """Curtains of light shimmering across the whole sky. They do not move down as the update
+    progresses: they just get brighter and more colourful until they fill everything. Colour is
+    PROGRESS: the width of the screen is the progress gradient, but only as much of it as has been
+    earned so far (a lavender-blue glow at the start, the full spectrum ending in mauve at the end).
+    Events send a glow sliding along the curtains. The light fades out around the status text."""
+    FPS = 20
+
+    def __init__(self):
+        super().__init__()
+        self.pulses = []
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        ax, ay, kk = self.soft(sc, cols, rows)
+        rnd = random.random
+        for _ in sc.ev[:3]:
+            self.pulses.append([random.uniform(0, cols), t])
+        self.pulses = [q for q in self.pulses if t - q[1] < 4.5][-8:]
+        boost = [0.0] * cols
+        for x0, t0 in self.pulses:
+            age = t - t0
+            cx = x0 + age * 24
+            amp = math.exp(-age * 0.7)
+            for c in range(max(0, int(cx) - 16), min(cols, int(cx) + 17)):
+                boost[c] += amp * math.exp(-(((c - cx) / 6) ** 2))
+        gain = 0.35 + 2.2 * p  # how far the light reaches: more of the sky lights up as it grows
+        spread = 0.08 + 0.92 * p  # how much of the colour gradient is in use
+        floor = 0.55 * p ** 2
+        sin, exp = math.sin, math.exp
+        for c in range(cols):
+            b = boost[c]
+            ray0 = c * 0.9 + t * 1.7 + 2.2 * sin(c * 0.1 + t * 0.3)
+            ray20 = c * 0.55 - t * 1.1 + 1.3 + 1.6 * sin(c * 0.07 + t * 0.5)
+            yc = rows * (0.36 + 0.11 * sin(c * 0.03 + t * 0.35) + 0.05 * sin(c * 0.08 - t * 0.6))
+            yc2 = rows * (0.62 + 0.10 * sin(c * 0.025 - t * 0.3 + 2.0))
+            w = rows * (0.20 + 0.14 * p)
+            x = c / cols
+            axc = ax[c]
+            for r in range(rows):
+                a_ = 1.0 - kk * (1.0 - SOFT[min(63, int((axc + ay[r]) * 20))])
+                if a_ < 0.03 or (a_ < 1.0 and rnd() > a_):
+                    continue
+                d1 = (r - yc) / (w * (1.5 if r < yc else 0.7))  # soft above the bright lower edge, sharp below it
+                e1 = exp(-d1 * d1)
+                d2 = (r - yc2) / (w * 1.3)
+                e2 = 0.8 * exp(-d2 * d2)
+                ray = 0.55 + 0.45 * sin(ray0 + r * 0.14)  # rays lean as they fall
+                ray2 = 0.55 + 0.45 * sin(ray20 - r * 0.09)
+                f = (e1 * ray + e2 * ray2) * (0.8 + 0.2 * sin(r * 0.4 - t * 1.6 + c * 0.25)) + floor + 0.55 * b * e1
+                lvl = 1.0 - exp(-f * gain)  # tone-mapped: keeps its shape as it brightens
+                if a_ < 1.0:
+                    lvl *= 0.3 + 0.7 * a_
+                k = int(lvl * 8 + 0.5)
+                if k < 1:
+                    continue
+                chars[r][c] = DENS[k][self.glyphs[r][c] % DENS_N[k]]
+                colors[r][c] = pidx(min(1.0, (x + 0.12 * r / rows) * spread), min(15, int(lvl * 15 + 0.5)))
+        return self.finish(chars, colors, sc)
+
+
+# =========================================================================== style 7: galaxy
+class Galaxy(Renderer):
+    """A spiral galaxy with a definite edge: a true circle a little bigger than the screen's short axis (so the long
+    axis shows the rim while the short one runs off), at full size almost from the start. Progress is an awakening: a bright
+    front sweeps outward from the core, stars inside it shine and the rest of the galaxy waits, dim but
+    visible; when the front reaches the rim the whole galaxy is lit. It turns at one steady rate whatever
+    is happening; events only make stars flare and, now and then, a supernova goes off. Colour is RADIUS,
+    blended smoothly from a warm core out to your mauve and lavender rim; supernovae wear the stage colour."""
+    FPS = 22
+    ARMS = 2  # like the Milky Way ...
+    WIND = 20.0  # ... wound about three turns from the core to the rim, so it reads as many arms,
+    WINDEXP = 2.0  # ... gently at the core and tighter and tighter towards the rim (bigger = more so)
+    SIZE = 1.3  # galaxy radius as a multiple of the screen's short half-axis (1.0 would just touch it)
+    ARMFAT = 0.75  # how sharply an arm falls off to either side: smaller = fatter arms (was 2.0, then 1.2)
+    RB = 4  # radial bins per row unit: arms this steep need fine bins or their edges turn to stairs
+    SPIN = 0.30  # radians per second at the rim; the middle turns faster
+    NA = 512
+
+    def __init__(self):
+        super().__init__()
+        self.novae = []  # (point index, t0, accent)
+        self.flares = {}  # point index -> t0
+        self.armlut = [max(0.0, math.cos(TAU * i / self.NA)) ** self.ARMFAT for i in range(self.NA)]
+
+    def on_resize(self, cols, rows):
+        self.rbin, self.abin = [], []
+        top = 0
+        for r in range(rows):
+            dy = r + 0.5 - rows / 2
+            rr, aa = [], []
+            for c in range(cols):
+                dx = (c + 0.5 - cols / 2) * 0.5  # a cell is about twice as tall as it is wide
+                rr.append(int(math.hypot(dx, dy) * self.RB))
+                aa.append(int((math.atan2(dy, dx) + math.pi) / TAU * self.NA) % self.NA)
+            top = max(top, max(rr))
+            self.rbin.append(rr)
+            self.abin.append(aa)
+        self.nb = top + 2
+        self.rc = math.hypot(cols / 4, rows / 2)  # out to the corners, in row units
+        self.Rg = min(rows / 2, cols / 4) * self.SIZE  # the galaxy's own radius, in row units: the short axis runs off the screen, the long one shows the rim
+        n = max(300, cols * rows // 18)
+        self.pts = sorted((random.random() ** 0.8, random.random() * TAU, random.random() * 6.3) for _ in range(n))
+        self.novae, self.flares = [], {}
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        mid = rows // 2
+        ax, ay, kk = self.soft(sc, cols, rows, 0.8, 1.5, 3.8)  # tight around the text
+        nb, rc, NA, ARMS, Rg = self.nb, self.rc, self.NA, self.ARMS, self.Rg
+        rpn = 0.25 + 0.80 * min(1.0, p / 0.08)  # the galaxy itself is full size almost straight away ...
+        lit = 1.04 * p  # ... and this is the progress: how far out the awakened (bright) region reaches (1.0 = the rim)
+        exp, log = math.exp, math.log
+        bu, di, ph, gc = [-1.0] * nb, [0.0] * nb, [0] * nb, [0] * nb
+        for b in range(nb):
+            rn = (b + 0.5) / (self.RB * Rg)  # distance from the core as a fraction of the galaxy's own radius
+            if rn > rpn:
+                break
+            fall = 1.0 / (1.0 + exp((rn - 0.93) / 0.03))  # the rim: arms and glow fade out over a few rows, then nothing
+            bright = 1.0 if rn <= lit else 0.38 + 0.62 * exp(-(rn - lit) / 0.10)  # dim beyond the front, with a soft shoulder
+            e = abs(rn - lit)
+            edge = 0.55 * (1 - e / 0.03) ** 1.5 if (e < 0.03 and 0.005 < p and lit < 0.97) else 0.0  # the ring marking the front
+            bu[b] = (exp(-(rn / 0.26) ** 2) * bright + edge) * fall
+            di[b] = 1.0 * exp(-rn / 0.60) * bright * fall
+            # arms trail: the pattern turns the opposite way to the way the arms wind outward
+            ph[b] = int(math.floor((-t * self.SPIN * 0.8 + self.WIND * rn ** self.WINDEXP) / TAU * NA)) % NA
+            gc[b] = GBASE + min(63, int(min(1.0, rn / 0.9) * 63 + 0.5)) * BW
+        lut = self.armlut
+        rnd = random.random
+        for r in range(rows):
+            rrow, arow, grow = self.rbin[r], self.abin[r], self.glyphs[r]
+            crow, kcol = chars[r], colors[r]
+            ayr = ay[r]
+            for c in range(cols):
+                b = rrow[c]
+                u = bu[b]
+                if u < 0:
+                    continue
+                d2 = ax[c] + ayr
+                a_ = 1.0
+                if d2 < 3.15:
+                    a_ = 1.0 - kk * (1.0 - SOFT[int(d2 * 20)])
+                    if a_ < 1.0 and (a_ < 0.03 or rnd() > a_):
+                        continue
+                arm = lut[(ARMS * (arow[c] - ph[b])) & (NA - 1)]
+                v = (u + di[b] * (0.14 + 0.86 * arm)) * 2.2
+                if v > 1.0:
+                    v = 1.0
+                if a_ < 1.0:
+                    v *= 0.3 + 0.7 * a_
+                k = int(v * 8 + 0.5)
+                if k == 0:
+                    continue
+                crow[c] = DENS[k][grow[c] % DENS_N[k]]
+                kcol[c] = gc[b] + min(15, int(v * 15 + 0.5) + 2)
+
+        # stars that twinkle on top of the glow
+        dots = Dots(cols, rows)
+        cx, cy, R = cols, rows * 2, Rg * 4  # the middle and the galaxy's radius, in (square) dots
+        cos, sin = math.cos, math.sin
+        pts, fl = self.pts, self.flares
+        vis = 0
+        while vis < len(pts) and pts[vis][0] <= min(rpn, 1.0):
+            vis += 1
+        if vis:
+            for _ in range(len(sc.ev[:3]) * 6):  # events make a few stars flare up
+                fl[random.randrange(vis)] = t
+            for _ in sc.ev[:2]:
+                self.novae.append((random.randrange(vis), t, sc.acc))
+        for i in range(vis):
+            r, th0, tp = pts[i]
+            th = th0 - t * self.SPIN * 0.8
+            x, y = cx + r * R * cos(th), cy + r * R * sin(th)
+            g = gc_color(r)
+            lvl = (0.30 + 0.70 * max(0.0, sin(t * 1.3 + tp)) ** 3) * (1.0 if r <= lit else 0.4) * (1.0 if r < 0.88 else max(0.0, (1.0 - r) / 0.12))  # twinkling; none past the rim
+            ts = fl.get(i)
+            if ts is not None and t - ts < 0.9:
+                age = t - ts
+                lvl = 1.0
+                if age < 0.5:  # a little cross
+                    for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                        dots.plot(x + dx, y + dy, 0.6 * (1 - age / 0.5) + 0.2, g)
+            dots.plot(x, y, lvl, g)
+        for k in [k for k, v in fl.items() if t - v > 0.9]:
+            del fl[k]
+        live = []
+        for i, t0, a in self.novae:
+            age = t - t0
+            if age > 1.0 or i >= len(pts):
+                continue
+            live.append((i, t0, a))
+            r, th0, _ = pts[i]
+            th = th0 - t * self.SPIN * 0.8
+            x, y = cx + r * R * cos(th), cy + r * R * sin(th)
+            rad = age * 16
+            col = FIXED_COL[a]
+            for k in range(10):
+                an = k * TAU / 10
+                dots.plot(x + cos(an) * rad, y + sin(an) * rad, 0.95 * (1 - age), col)
+            dots.plot(x, y, 1.0, col)
+        self.novae = live[-10:]
+        dots.emit_soft(chars, colors, ax, ay, kk)
+        return self.finish(chars, colors, sc)
+
+
+def gc_color(rn):
+    """(ramp base, head) of the galaxy colour at normalised radius rn."""
+    base = GBASE + min(63, int(min(1.0, rn / 0.9) * 63 + 0.5)) * BW
+    return base, base + 16
+
+
+# =========================================================================== style 8: forge
+class Forge(Renderer):
+    """A fire that climbs the screen as the update progresses: tongues of flame that lean and sway,
+    smoke above them, embers drifting up. Colour is HEAT, blended smoothly from deep red through
+    orange to a pale yellow core, so the more has been done the hotter it burns. Events throw a flare
+    off the coals and a burst of embers; the flames never stop moving. The flames fade out around the
+    status text.
+
+    It grows more violent the further the update gets: a small, calm fire at the start; taller, faster,
+    more leaping flames, flung embers and flare-ups by the end.
+
+    The finale is a gasoline pour: when the shutdown countdown starts there is a golden flash at the
+    base, streaks of energy shoot up, and a bright blast wave rushes up through the
+    fire that is already burning, leaving roaring flame behind it all the way to the top. The same
+    heat field carries on throughout, so it grows out of what was on screen rather than replacing it.
+    Then the fuel is cut and it burns out, shrinking back down into the coals."""
+    FPS = 22
+    FADE_SECS = 2.2
+    BLAST_SECS = 0.9  # how long the blast wave takes to reach the top
+
+    def __init__(self):
+        super().__init__()
+        self.embers = []  # [x, y, vy, phase, t0, life]
+        self.beams = []  # [x, y, vy]: streaks of energy
+        self.last_t = None
+        self.blast = None  # time the countdown started
+
+    def on_resize(self, cols, rows):
+        self.heat = [[0.0] * cols for _ in range(rows)]
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        dt = 0.04 if self.last_t is None else max(0.0, min(0.25, t - self.last_t))
+        self.last_t = t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        ax, ay, kk = self.soft(sc, cols, rows, 0.85, 2.0, 4.2)
+        heat, rnd = self.heat, random.random
+        sin = math.sin
+        ending = sc.f > 0  # the blaze is at its height and the fuel is cut: burn out
+        cd = 1.0 if ending else 1.0 - sc.h  # 0 normally; 0 -> 1 over the closing countdown
+
+        if cd == 0:
+            self.blast = None
+        elif self.blast is None:  # the moment the shutdown countdown starts: pour the gasoline
+            self.blast = t
+            for r in range(rows - 1, max(-1, rows - 1 - max(3, rows // 16)), -1):  # a fireball at the base
+                for c in range(cols):
+                    heat[r][c] = max(heat[r][c], 1.0 - 0.15 * rnd())
+            for _ in range(240):
+                self.embers.append([random.uniform(0, cols), rows - 2.0, random.uniform(20, 55), random.random() * 6.3, t, random.uniform(1.4, 3.6)])
+        tb = 0.0 if self.blast is None else t - self.blast
+        bp = min(1.0, tb / self.BLAST_SECS)
+        front = rows * 1.25 * (1 - (1 - bp) ** 2.2)  # how high the blast wave is, in rows: fast at first
+        full = 1.0 if ending else front / (rows * 1.25)  # 0 -> 1: how much of the screen is ablaze
+        flash = 0.0 if (self.blast is None or ending) else max(0.0, 1 - tb / 0.45)  # the burst of light
+
+        vio = 0.85 * p ** 1.2  # how violent the fire is: small and calm at the start, fierce near the end
+        I = vio + (1.0 - vio) * full  # ... and the finale carries straight on from there
+        base_h = ((0.10 + 0.95 * p) * rows + 2) * (1 + 0.15 * vio)
+        hgt = base_h + (2.8 * rows - base_h) * full  # the flames' height ramps up from wherever it was
+        src = min(1.0, 0.78 + 0.18 * min(1.0, p * 3 + 0.2) + 0.10 * vio + 0.12 * full)
+        cool0 = 1.7 / hgt * (1.5 if ending else 1.0)
+        tong = [0.5 + 0.5 * sin(c * 0.13 + t * (1.9 + 2.5 * I)) * sin(c * 0.047 - t * 1.1 + 1.0) + 0.25 * sin(c * 0.31 + t * (2.7 + 3.0 * I)) for c in range(cols)]
+        coolc = [cool0 * max(0.12, 1.25 - (0.8 + 0.4 * I) * min(1.0, max(0.0, v))) for v in tong]
+        bottom = heat[rows - 1]
+        if ending:
+            for c in range(cols):
+                bottom[c] *= 0.90  # no more fuel: the coals die down and the flames shrink with them
+        else:
+            for c in range(cols):
+                bottom[c] = 1.0 if tb < 0.5 and self.blast is not None else src * (0.88 + 0.12 * rnd())
+            if self.blast is None:
+                for _ in sc.ev[:3]:
+                    c0 = random.randrange(cols)
+                    for c in range(max(0, c0 - 10), min(cols, c0 + 11)):
+                        bottom[c] = 1.0
+                        heat[rows - 2][c] = max(heat[rows - 2][c], 1.0 - abs(c - c0) / 12)
+                    for _ in range(6):
+                        self.embers.append([c0 + random.uniform(-6, 6), rows - 2.0, random.uniform(8, 18), random.random() * 6.3, t, random.uniform(1.8, 3.8)])
+        if not ending and self.blast is None and rnd() < 2.2 * vio ** 2 * dt:  # flare-ups, more and more often
+            c0, hj = random.randrange(cols), int(rows * random.uniform(0.25, 0.65))
+            for c in range(max(0, c0 - 2), min(cols, c0 + 3)):
+                for r in range(rows - 1, max(-1, rows - 1 - hj), -1):
+                    heat[r][c] = max(heat[r][c], 0.95 - 0.35 * (rows - 1 - r) / max(1, hj))
+            for _ in range(int(2 + 8 * vio)):
+                self.embers.append([c0 + random.uniform(-4, 4), rows - 2.0, random.uniform(10, 24), random.random() * 6.3, t, random.uniform(1.6, 3.4)])
+        # the blast wave: a hot, jagged band racing up through the flames that are already there
+        lead = None
+        if self.blast is not None and not ending and tb < 1.6:
+            lead = []
+            for c in range(cols):
+                yc = int(front + 2.5 * sin(c * 0.31 + t * 9) + 1.5 * sin(c * 0.77 - t * 13) + 1.5 * rnd())
+                lead.append(yc)
+                for y in range(max(0, yc - 9), min(rows, yc + 1)):
+                    r = rows - 1 - y
+                    v = 1.0 - 0.45 * (yc - y) / 9  # hottest at the leading edge
+                    if heat[r][c] < v:
+                        heat[r][c] = v
+            if tb < 1.0:  # streaks of energy shooting up from the base
+                for _ in range(max(6, cols // 12)):
+                    self.beams.append([random.randrange(cols), 0.0, random.uniform(90, 190)])
+
+        for r in range(rows - 2, -1, -1):
+            below, row = heat[r + 1], heat[r]
+            s = 1.7 * sin(t * 1.3 + r * 0.09) + 0.9 * sin(t * 2.3 + r * 0.23 + 1.0)  # the flames lean and sway, more higher up
+            s *= (0.4 + 0.6 * (1 - r / rows)) * (0.55 + 0.9 * I) * (1 - 0.45 * full)  # livelier as it escalates, calmer once it roars so the heat stays put
+            i0 = math.floor(s)
+            f = s - i0
+            i0 = int(i0)
+
+            def shifted(k):  # the row below, slid sideways; the edges repeat themselves so heat is never starved
+                if k >= 0:
+                    return below[k:] + [below[-1]] * k if k < cols else [below[-1]] * cols
+                return [below[0]] * (-k) + below[:cols + k] if -k < cols else [below[0]] * cols
+
+            l0, l1 = shifted(i0), shifted(i0 + 1)
+            g = 1 - f
+            heat[r] = [0.35 * o + 0.65 * (v if v > 0.0 else 0.0) for o, v in
+                       zip(row, [(a * g + b * f) - cc * (0.35 + 0.9 * rnd()) for a, b, cc in zip(l0, l1, coolc)])]
+        if not ending and rnd() < (3 + 10 * sc.en + 24 * I) * dt:
+            self.embers.append([random.randrange(cols), rows - 2.0, random.uniform(5, 14) + 32 * I, random.random() * 6.3, t, random.uniform(1.8, 3.8)])
+        lick = [0.5 + 0.25 * sin(c * 0.37 + t * 5.0 + 2.0 * sin(c * 0.05 + t)) + 0.25 * sin(c * 0.91 - t * 7.3 + 1.7 * sin(c * 0.13 + t * 1.3)) for c in range(cols)] if I > 0.2 else None
+        for r in range(rows):
+            crow, krow, hrow, grow, ayr = chars[r], colors[r], heat[r], self.glyphs[r], ay[r]
+            fl = flash if (rows - 1 - r) <= front + 3 else 0.0  # the burst of light spreads out with the blast wave
+            for c in range(cols):
+                h = hrow[c]
+                d2 = ax[c] + ayr
+                a_ = 1.0
+                if d2 < 3.15:  # flames thin out and dim towards the text
+                    a_ = 1.0 - kk * (1.0 - SOFT[int(d2 * 20)])
+                    if a_ < 1.0 and (a_ < 0.03 or rnd() > a_):
+                        continue
+                if h < 0.07:
+                    if h > 0.025 and rnd() < h * 5:  # smoke: dim, sparse, hanging above the flames
+                        crow[c] = DENS[1][grow[c] % DENS_N[1]]
+                        krow[c] = 3
+                    continue
+                hv = h * (1.25 + 0.10 * I)
+                if lick is not None:  # as it gets violent: licks of flame and flicker inside the blaze
+                    hv *= 1.0 - I * (0.14 * rnd() + 0.13 * lick[c])
+                if fl > 0:  # the burst of light
+                    hv += fl * 0.6
+                if hv > 1.0:
+                    hv = 1.0
+                if a_ < 1.0:
+                    hv *= 0.3 + 0.7 * a_
+                k = int(hv * 7.4 + 0.5)
+                if k < 1:
+                    continue
+                crow[c] = DENS[k][grow[c] % DENS_N[k]]
+                krow[c] = hidx(0.80 + 0.14 * rnd(), 15) if (fl > 0.25 and hv > 0.9) else hidx(hv ** 2.0, 9 + int(hv * 6))  # the flash is a warm gold, not white
+
+        def put(y, c, k, idx):  # draw into the cell y rows above the bottom, if it is clear of the text
+            r = rows - 1 - y
+            if 0 <= r < rows and 0 <= c < cols and att_vis(ax, ay, kk, r, c) > 0.5:
+                chars[r][c] = DENS[k][random.randrange(DENS_N[k])]
+                colors[r][c] = idx
+
+        if lead is not None:  # the white-hot edge of the blast wave
+            fade = max(0.0, 1.0 - max(0.0, tb - 0.9) / 0.7)
+            for c in range(cols):
+                if fade > 0.05 and lead[c] < rows + 4:
+                    put(lead[c], c, 8, hidx(0.92, 15))
+                    put(lead[c] - 1, c, 7, hidx(0.88, 15) if fade > 0.5 else hidx(0.8, 14))
+                    put(lead[c] + 1, c, 3, hidx(0.7, 13))
+        live_b = []
+        for bm in self.beams:  # energy streaks: a bright head with a trail behind it
+            bm[1] += bm[2] * dt
+            if bm[1] > rows + 12:
+                continue
+            live_b.append(bm)
+            for i in range(9):
+                put(int(bm[1]) - i, int(bm[0]), 8 if i < 2 else 5, hidx(0.95, 15) if i < 2 else hidx(max(0.6, 0.92 - i * 0.04), 15 if i < 5 else 13))
+        self.beams = live_b[-400:]
+
+        live = []
+        for e in self.embers:
+            age = t - e[4]
+            if age > e[5]:
+                continue
+            e[1] -= e[2] * dt
+            e[0] += (2.5 * sin(t * 2.1 + e[3]) + 1.2 * sin(t * 5.3 + e[3] * 2)) * dt * 3
+            r, c = int(e[1]), int(e[0])
+            if 0 <= c < cols and 0 <= r < rows:
+                live.append(e)
+                if (heat[r][c] < 0.45 or full > 0.3) and att_vis(ax, ay, kk, r, c) > 0.6:  # a spark, bright on top of the blaze too
+                    f = age / e[5]
+                    chars[r][c] = DENS[3 if f < 0.5 else 2][random.randrange(DENS_N[3 if f < 0.5 else 2])]
+                    colors[r][c] = (hidx(0.92, 15) if f < 0.6 else hidx(0.8, 14)) if full > 0.3 else hidx(max(0.12, 1.0 - f * 0.95), 16 if f < 0.3 else 14 - int(f * 6))
+        self.embers = live[-(320 if full > 0 else 80):]
+        # the fire burns out first and only then does the screen go dark
+        return self.finish(chars, colors, sc, fade=max(0.0, (sc.f - 0.45) / 0.55))
+
+
+# =========================================================================== style 9: helix
+class Helix(Renderer):
+    """Strands of DNA across the screen, lit left to right as the update progresses. The twist is
+    integrated smoothly, so it never jumps. The strand in front is thick and the one behind thin, which
+    gives it depth. Colour is PROGRESS: each rung is tinted by how far along the update it stands for,
+    blending smoothly from lavender on the left to mauve on the right. Events send bright beads down
+    the strands, and the leading edge throws sparks."""
+
+    def __init__(self):
+        super().__init__()
+        self.beads = []  # [x0, t0]
+        self.phase = 0.0
+        self.last_t = None
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        dt = 0.04 if self.last_t is None else max(0.0, min(0.25, t - self.last_t))
+        self.last_t = t
+        self.phase += (1.3 + 1.1 * sc.en) * dt  # integrate the speed so a change of speed never jumps the twist
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        mid = rows // 2
+        hh = self.hole_rows(cols, sc.h)
+        dots = Dots(cols, rows)
+        W2, H4 = cols * 2, rows * 4
+        lanes = max(3, rows // 12)
+        spacing = H4 / lanes
+        A = spacing * 0.30
+        lit = p * W2
+        for _ in sc.ev[:3]:
+            self.beads.append([random.uniform(0, max(1.0, lit * 0.6)), t])
+        self.beads = [q for q in self.beads if t - q[1] < 3.5][-8:]
+        sin, cos, exp = math.sin, math.cos, math.exp
+        dim = (PBASE, PBASE + 16)
+        for j in range(lanes):
+            yc = (j + 0.5) * spacing
+            ph = self.phase + j * 0.9  # neighbouring lanes are a little out of step, so the twist rolls down the screen
+            pa = pb = pza = None
+            for x in range(0, W2 + 1, 2):
+                ang = x * 0.075 + ph
+                s, z = sin(ang), cos(ang)
+                ya, yb = yc + A * s, yc - A * s
+                on = x < lit
+                bead = 0.0
+                for x0, t0 in self.beads:
+                    d = x - (x0 + 150 * (t - t0))
+                    if -60 < d < 12:
+                        bead = max(bead, exp(-((d + 6) / 16) ** 2) * (1 - (t - t0) / 3.5))
+                if on:
+                    base = PBASE + min(63, int(x / W2 * 63 + 0.5)) * BW
+                    col = (base, base + 16)
+                    la = min(1.0, 0.45 + 0.40 * max(0.0, z) + 0.6 * bead)
+                    lb = min(1.0, 0.45 + 0.40 * max(0.0, -z) + 0.6 * bead)
+                else:
+                    col, la, lb = dim, 0.22, 0.22
+                if pa is not None:
+                    dots.line(x - 2, pa, x, ya, la, col)
+                    dots.line(x - 2, pb, x, yb, lb, col)
+                    if on and z > 0:  # the strand in front is thick
+                        dots.line(x - 2, pa + 1, x, ya + 1, la * 0.9, col)
+                    elif on:
+                        dots.line(x - 2, pb + 1, x, yb + 1, lb * 0.9, col)
+                if on and x % 8 == 0:
+                    dots.line(x, ya, x, yb, min(0.9, 0.30 + 0.45 * abs(z) + 0.5 * bead), col)
+                if on and bead > 0.6:
+                    dots.plot(x, ya, 1.0, col)
+                    dots.plot(x, yb, 1.0, col)
+                pa, pb = ya, yb
+            if lit > 2:  # sparks thrown off at the leading edge
+                base = PBASE + min(63, int(lit / W2 * 63 + 0.5)) * BW
+                for _ in range(3):
+                    dots.plot(lit + random.random() * 9, yc + random.gauss(0, A * 0.7), 0.8 + random.random() * 0.2, (base, base + 16))
+        ax, ay, kk = self.soft(sc, cols, rows, 0.85, 2.0, 4.0)
+        dots.emit_soft(chars, colors, ax, ay, kk)
+        return self.finish(chars, colors, sc)
+
+
+# =========================================================================== style 10: warp
+class Warp(Renderer):
+    """Flying through a starfield with the status text as the vanishing point: stars streak all the way
+    out past the edges of the screen. More stars appear as the update progresses; they streak faster
+    the busier it is and drift gently when it is quiet. Colour is STAGE, blended smoothly from one
+    stage's colour to the next as the update moves on. Events send a burst. At the end a black hole
+    opens where the text is: the stars curve in towards it faster and faster, a glowing ring marks the
+    edge of the dark, and the dark grows until it swallows the text and then the whole screen."""
+
+    def on_resize(self, cols, rows):
+        n = max(500, cols * rows // 4)
+        self.n = n
+        self.r = [random.random() * 0.6 for _ in range(n)]
+        self.th = [random.random() * TAU for _ in range(n)]
+        self.sp = [0.6 + random.random() for _ in range(n)]
+        self.boost = [1.0] * n
+        self.last_t = None
+
+    def frame(self, sc):
+        cols, rows = self.prep(sc)
+        p, t = sc.p, sc.t
+        dt = 0.04 if self.last_t is None else max(0.0, min(0.25, t - self.last_t))
+        self.last_t = t
+        chars = [[" "] * cols for _ in range(rows)]
+        colors = [[-1] * cols for _ in range(rows)]
+        mid = rows // 2
+        dots = Dots(cols, rows)
+        cx, cy = cols, rows * 2  # dots are square, so the field is a true circle ...
+        R = math.hypot(cx, cy)  # ... big enough to reach the corners
+        dk = 1.0 if sc.f > 0 else 1.0 - sc.h  # 0 normally; 0 -> 1 over the closing countdown: the black hole
+        rbh = dk * R * 1.3  # the dark's radius, in dots
+        act = int(self.n * (0.30 + 0.70 * p)) if dk == 0 else self.n
+        base = 0.20 + 0.60 * sc.en
+        if dk == 0:
+            for _ in sc.ev[:2]:
+                for i in random.sample(range(act), min(25, act)) if act else ():
+                    self.boost[i], self.r[i] = 5.0, random.random() * 0.1
+        cos, sin = math.cos, math.sin
+        sb = SBASE + min(len(BANK_STAGE) - 1, max(0, int(sc.sp / (len(ORDER) - 1) * (len(BANK_STAGE) - 1) + 0.5))) * BW
+        col = (sb, sb + 16)
+        for i in range(act):
+            r, th = self.r[i], self.th[i]
+            if r < 0:
+                continue
+            bst = self.boost[i]
+            fast = self.sp[i] * bst * base
+            out = fast * (r + 0.06) * dt * 3 * (1 - dk)
+            inn = dk * (0.30 + 1.1 * dk) / (0.30 + r) * dt  # falling in: faster the closer it gets
+            r2 = r + out - inn
+            th2 = th + dk * dt * 2.2 / (r + 0.10)  # and swirling round as it goes
+            if bst > 1.0:
+                self.boost[i] = max(1.0, bst - dt * 3)
+            ct, st = cos(th2), sin(th2)
+            x2, y2 = cx + r2 * R * ct, cy + r2 * R * st
+            if r2 * R < rbh:  # swallowed
+                self.r[i] = -1.0
+                continue
+            if dk == 0 and (abs(x2 - cx) > cx + 8 or abs(y2 - cy) > cy + 8):  # off the screen: back to the middle
+                r2, th2 = random.random() * 0.06, random.random() * TAU
+                self.th[i], self.r[i] = th2, r2
+                continue
+            self.r[i], self.th[i] = r2, th2
+            lvl = min(1.0, 0.30 + r2 * 1.1)
+            ln = min(0.5, (0.02 + 0.09 * fast + 0.12 * dk) * (0.25 + r2))  # streak length grows with speed and distance
+            if dk > 0:  # falling in: the streak follows the curved path it just took
+                x0, y0 = cx + r * R * cos(th), cy + r * R * sin(th)
+            else:
+                x0, y0 = cx + (r2 - ln) * R * ct, cy + (r2 - ln) * R * st
+            dots.line(x0, y0, x2, y2, lvl, col, 1.7)
+        if 0.02 < dk < 1.0 and rbh < R * 1.2:  # the glowing edge of the dark, brightest on one side
+            for dr, lv_ in ((-1.5, 0.55), (0.0, 1.0), (1.5, 1.0), (3.5, 0.8), (6.0, 0.55), (9.5, 0.32), (14.0, 0.18)):
+                rr = rbh + dr
+                if rr <= 0:
+                    continue
+                n = max(24, int(TAU * rr / 0.9))
+                for j in range(n):
+                    an = j * TAU / n
+                    beam = 0.55 + 0.45 * cos(an - 0.9 + t * 0.7)
+                    hc = hidx(0.45 + 0.4 * beam, 0)
+                    dots.plot(cx + rr * cos(an), cy + rr * sin(an), min(1.0, lv_ * (0.45 + 0.55 * beam)), (hc, hc + 16))
+        ax, ay, kk = self.soft(sc, cols, rows, 0.85, 2.0, 4.0)
+        dots.emit_soft(chars, colors, ax, ay, kk)
+        if dk > 0:  # the text goes in the dark from the middle outwards
+            for c in range(cols):
+                if abs(c + 0.5 - cols / 2) * 2 < rbh * 0.95:
+                    chars[mid][c], colors[mid][c] = " ", 0
+        return self.finish(chars, colors, sc)
+
+
+STYLES = {"rain": Rain, "tide": Tide, "sonar": Sonar, "scope": Scope,
+          "aurora": Aurora, "galaxy": Galaxy, "forge": Forge, "helix": Helix, "warp": Warp}
+CYCLE_SECS = 25  # --style cycle: how long each style plays
 
 
 # --------------------------------------------------------------------------- terminal helpers
@@ -467,18 +1862,46 @@ atexit.register(leave_screen)
 
 
 # --------------------------------------------------------------------------- demo source
-def demo_schedule():
-    """Fake log in the same shape as yay's real non-tty output, with plausible timing."""
+DEMO_SPEED = {"normal": 0.6, "small": 0.25, "large": 1.0}
+BIG = {"linux", "firefox", "electron43", "mesa", "qt6-webengine", "chromium", "llvm-libs", "nvidia-utils"}
+LARGE_REPO = ["linux", "linux-headers", "nvidia-utils", "mesa", "llvm-libs", "firefox", "electron43",
+              "qt6-webengine", "chromium", "harfbuzz", "harfbuzz-icu", "libcloudproviders", "python-wcwidth",
+              "lz4", "gtk4", "glib2", "systemd", "util-linux", "openssl", "curl", "git", "vim", "zsh", "pipewire"]
+
+
+def demo_schedule(profile="normal", speed=None):
+    """Fake log in the same shape as yay's real non-tty output, with plausible timing.
+
+    normal  a typical update
+    small   almost nothing to fetch: downloads and installs fly past
+    large   the download phase dominates (long gaps between packages), the install after it is long too
+    """
+    rng = random.Random(7)
+    sp = DEMO_SPEED[profile] if speed is None else speed
     s, t = [], 0.0
-    speed = 0.6
 
     def add(dt, line):
         nonlocal t
-        t += dt * speed
+        t += dt * sp
         s.append((t, line))
 
-    repo = ["lz4", "electron43", "firefox", "harfbuzz", "harfbuzz-icu", "libcloudproviders", "python-wcwidth", "mesa"]
-    aur = ["claude-code", "claude-desktop", "visual-studio-code-bin"]
+    if profile == "small":
+        repo, aur = ["lz4", "harfbuzz"], ["claude-code"]
+    elif profile == "large":
+        repo, aur = LARGE_REPO, ["claude-code", "claude-desktop", "visual-studio-code-bin"]
+    else:
+        repo = ["lz4", "electron43", "firefox", "harfbuzz", "harfbuzz-icu", "libcloudproviders", "python-wcwidth", "mesa"]
+        aur = ["claude-code", "claude-desktop", "visual-studio-code-bin"]
+
+    def dl_time(n):
+        if profile == "large":
+            return rng.uniform(11, 20) if n in BIG else rng.uniform(1.5, 6.5)
+        return 0.9
+
+    def inst_time(n):
+        return (2.2 if n in BIG else 0.8) if profile == "large" else 0.7
+
+    compress = {"normal": 2.6, "small": 1.6, "large": 7.0}[profile]
     add(0.4, ":: Synchronizing package databases...")
     add(0.5, ":: Searching AUR for updates...")
     add(0.5, f":: {len(repo) + len(aur)} packages to upgrade/install.")
@@ -495,21 +1918,22 @@ def demo_schedule():
     add(0.4, f"Packages ({len(repo)}) " + "  ".join(repo))
     add(0.4, ":: Retrieving packages...")
     for n in repo:
-        add(0.9, f" {n}-1.1-1-x86_64 downloading...")
+        add(dl_time(n), f" {n}-1.1-1-x86_64 downloading...")
     for c in CHECKS:
         add(0.5, c + "...")
     add(0.3, ":: Processing package changes...")
     for n in repo:
-        add(0.7, f"upgrading {n}...")
+        add(inst_time(n), f"upgrading {n}...")
     add(0.4, ":: Running post-transaction hooks...")
-    for i, h in enumerate(["Arming ConditionNeedsUpdate", "Updating icon theme caches", "Updating the MIME type database"], 1):
-        add(0.6, f"({i}/3) {h}...")
+    hooks = ["Arming ConditionNeedsUpdate", "Updating icon theme caches", "Updating the MIME type database"]
+    for i, h in enumerate(hooks, 1):
+        add(0.6, f"({i}/{len(hooks)}) {h}...")
     for n in aur:
         add(0.5, f"==> Making package: {n} 1.1-1 (Wed Nov  4 16:19:33 2026)")
         for line, dt in (("==> Retrieving sources...", 0.4), ("==> Validating source files with sha256sums...", 0.4),
                          ("==> Extracting sources...", 0.6), ("==> Sources are ready.", 0.3),
                          ("==> Starting package()...", 0.8), ("==> Tidying install...", 0.6),
-                         ("==> Creating package \"x\"...", 0.5), ("  -> Compressing package...", 2.6),
+                         ("==> Creating package \"x\"...", 0.5), ("  -> Compressing package...", compress),
                          (f"==> Finished making: {n} 1.1-1 (Wed Nov  4 16:19:38 2026)", 0.4)):
             add(dt, line)
     add(0.5, "loading packages...")
@@ -522,6 +1946,556 @@ def demo_schedule():
     for i, h in enumerate(["Updating the MIME type database", "Updating the desktop file MIME type cache"], 1):
         add(0.6, f"({i}/2) {h}...")
     return s, t + 0.8
+
+
+# --------------------------------------------------------------------------- real-world calibration
+# The demos are built from what your machine has actually done, not from guesses: pacman.log records
+# every past `yay` run (when it synced, when the transaction ran, which hooks fired, how long the AUR
+# phase took), the sync databases give each package's real size, and a measured download speed
+# (--calibrate, --demo-huge, or any real update) turns sizes into time.
+STATE_DIR = Path(os.environ.get("UAS_STATE_DIR") or Path.home() / ".cache" / "update-and-shutdown")
+PROFILE = STATE_DIR / "profile.json"
+RUNS_DIR = STATE_DIR / "runs"
+PACMAN_LOG = Path(os.environ.get("UAS_PACMAN_LOG") or "/var/log/pacman.log")
+DEFAULT_RATE = 15e6  # bytes/s, assumed until a real speed is known
+UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
+DEFAULT_HOOKS = [("35-systemd-update.hook", 0.4), ("gtk-update-icon-cache.hook", 0.5), ("update-desktop-database.hook", 0.4)]
+BUILD_STEPS_FAKE = [("==> Retrieving sources...", 0.34), ("==> Validating source files with sha256sums...", 0.03),
+                    ("==> Extracting sources...", 0.12), ("==> Sources are ready.", 0.01),
+                    ("==> Starting package()...", 0.19), ("==> Tidying install...", 0.04),
+                    ('==> Creating package "x"...', 0.05), ("  -> Compressing package...", 0.20),
+                    ("==> Finished making: {n} 1.1-1 (Wed Nov  4 16:19:38 2026)", 0.02)]
+
+
+def load_profile():
+    try:
+        return json.loads(PROFILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_profile(d):
+    try:
+        PROFILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PROFILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d))
+        os.replace(tmp, PROFILE)
+    except OSError:
+        pass
+
+
+def add_rate_sample(bps, src):
+    """Remember a measured download speed (bytes/s) so every later demo predicts better."""
+    if bps and bps > 0:
+        prof = load_profile()
+        samples = prof.setdefault("rates", [])
+        samples.append({"bps": int(bps), "src": src, "t": int(time.time()), "v": 2})
+        del samples[:-20]
+        save_profile(prof)
+
+
+def _pacman(*args, timeout=60):
+    try:
+        return subprocess.run(["pacman", *args], capture_output=True, text=True, timeout=timeout,
+                              env=dict(os.environ, LC_ALL="C")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def native_pkgs():
+    return _pacman("-Qqn").split()
+
+
+def foreign_pkgs():
+    return _pacman("-Qqm").split()
+
+
+def pkg_sizes(refresh=False):
+    """{package: download size in bytes} for the installed repo packages, from the sync databases."""
+    prof = load_profile()
+    if not refresh and prof.get("sizes") and time.time() - prof.get("sizes_t", 0) < 14 * 86400:
+        return prof["sizes"]
+    names = native_pkgs()
+    sizes, name = {}, None
+    for l in _pacman("-Si", *names, timeout=120).splitlines() if names else ():
+        m = re.match(r"Name\s*:\s*(\S+)", l)
+        if m:
+            name = m.group(1)
+        m = re.match(r"Download Size\s*:\s*([\d.,]+)\s*(\w+)", l)
+        if m and name:
+            sizes[name] = int(float(m.group(1).replace(",", "")) * UNITS.get(m.group(2), 1))
+    if sizes:
+        prof["sizes"], prof["sizes_t"] = sizes, time.time()
+        save_profile(prof)
+    return sizes or prof.get("sizes", {})
+
+
+_RX_LOG = re.compile(r"^\[([^\]]+)\] \[([\w-]+)\] (.*)$")
+_RX_START = re.compile(r"^Running 'pacman (?:-Syu|-S(?: -[uy])+)(?: |')")  # how yay (and plain pacman) begin an update
+_RX_PK = re.compile(r"(upgraded|installed|reinstalled|downgraded) (\S+) \(")
+_RX_HK = re.compile(r"running '([^']+)'")
+
+
+def _ts(s):
+    try:
+        return time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def _hook_secs(hooks):
+    out = []
+    for i, (n, t) in enumerate(hooks):
+        nxt = hooks[i + 1][1] if i + 1 < len(hooks) else t + 0.6
+        out.append((n, max(0.15, nxt - t)))
+    return out
+
+
+def _summarise(c):
+    r, a = c["repo"], c["aur"]
+    rok = bool(r and r["tx1"] and r["pk"])
+    aok = bool(a and a["tx1"] and a["pk"])
+    if not (rok or aok):
+        return None
+    out = {"t": c["t"], "names": r["pk"] if rok else [], "aur": a["pk"] if aok else [],
+           "prep": (c["up"] - c["t"]) if c["up"] else None, "dl": None, "inst": None, "hooks": []}
+    last = c["up"] or c["t"]
+    if rok:
+        out["dl"] = (r["tx0"] - c["up"]) if c["up"] else None
+        out["inst"] = r["tx1"] - r["tx0"]
+        out["hooks"] = _hook_secs(r["hooks"])
+        last = r["hooks"][-1][1] if r["hooks"] else r["tx1"]
+    if aok and c["U"]:
+        out["aur_secs"] = max(0.0, c["U"] - last)
+        out["aur_inst"] = a["tx1"] - a["tx0"]
+        out["aur_hooks"] = _hook_secs(a["hooks"])
+    return out
+
+
+def parse_history(path=None):
+    """Past `yay` runs rebuilt from pacman.log, oldest first. Each is a dict: when it ran, the repo and
+    AUR packages, and how long its phases took (prep, download+checks, install, hooks, AUR build)."""
+    runs, cur, mode = [], None, None
+    try:
+        fh = open(path or PACMAN_LOG, errors="replace")
+    except OSError:
+        return []
+    with fh:
+        for line in fh:
+            m = _RX_LOG.match(line)
+            if not m:
+                continue
+            t = _ts(m.group(1))
+            src, msg = m.group(2), m.group(3)
+            if t is None:
+                continue
+            if src == "PACMAN":
+                if _RX_START.match(msg) and (cur is None or cur["up"] is not None or cur["repo"] or t - cur["t"] > 300):
+                    if cur:
+                        runs.append(cur)
+                    cur, mode = {"t": t, "up": None, "U": None, "repo": None, "aur": None}, None
+                elif cur is None:
+                    continue
+                elif msg == "starting full system upgrade" and cur["up"] is None:
+                    cur["up"] = t
+                elif msg.startswith("Running 'pacman -U") or msg.startswith("Running 'pacman -D"):
+                    if msg.startswith("Running 'pacman -U") and cur["U"] is None:
+                        cur["U"] = t
+                    mode = None
+            elif src == "ALPM" and cur is not None:
+                key = "aur" if cur["U"] else "repo"
+                if msg == "transaction started":
+                    if cur[key] is None:
+                        cur[key] = {"tx0": t, "tx1": None, "pk": [], "hooks": []}
+                        mode = "tx"
+                    else:
+                        mode = None
+                elif msg == "transaction completed":
+                    if mode == "tx" and cur[key]:
+                        cur[key]["tx1"] = t
+                        mode = "hooks"
+                elif msg.startswith("transaction interrupted"):
+                    mode = None
+                elif mode == "tx":
+                    mp = _RX_PK.match(msg)
+                    if mp:
+                        cur[key]["pk"].append(mp.group(2))
+                elif mode == "hooks":
+                    mh = _RX_HK.match(msg)
+                    if mh:
+                        cur[key]["hooks"].append((mh.group(1), t))
+    if cur:
+        runs.append(cur)
+    return [s for s in (_summarise(c) for c in runs if c["up"] is not None) if s]  # only real full upgrades
+
+
+def _med(xs, default):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else default
+
+
+def overhead_of(hist, sizes):
+    """Seconds every update spends between 'starting the upgrade' and the transaction even when there is almost
+    nothing to download (resolving, keyring and integrity checks...): the median window of the tiny updates."""
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    small = [h["dl"] for h in hist if h["names"] and h.get("dl") is not None and 0 < h["dl"] < 120
+             and sum(sizes.get(n, med) for n in h["names"]) < 15e6]
+    return statistics.median(small) if len(small) >= 3 else 3.0
+
+
+def best_rate(prof, hist, sizes):
+    """(bytes/s, where it came from): a measured speed if there is one, else estimated from your history."""
+    s = [x for x in (prof.get("rates") or []) if x.get("v") == 2 or x.get("src") != "huge"]  # early --demo-huge samples counted the checks
+    if s:
+        return statistics.median([x["bps"] for x in s[-5:]]), f"measured ({s[-1]['src']}, {len(s)} sample{'s' if len(s) > 1 else ''})"
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    est, ov = [], overhead_of(hist, sizes)
+    for h in hist:
+        if h["names"] and h.get("dl") and ov + 2 <= h["dl"] < 600:  # (longer than 10 min means you went to make tea)
+            b = sum(sizes.get(n, med) for n in h["names"])
+            if b >= 20e6:
+                est.append(b / max(1.0, h["dl"] - ov))
+    if est:
+        return statistics.median(est), f"estimated from {len(est)} of your past updates"
+    return DEFAULT_RATE, "assumed: run --calibrate to measure it"
+
+
+class Estimator:
+    """Expected seconds of each stage of an update, from your own history and the real package sizes.
+    The progress bar uses these to divide itself between stages, so it advances at the pace of time
+    instead of the pace of a guess made up in advance."""
+
+    def __init__(self, hist, sizes, rate):
+        self.sizes, self.rate = sizes, rate
+        self.med = statistics.median(list(sizes.values())) if sizes else 300000
+        self.ov = overhead_of(hist, sizes)
+        rep = [h for h in hist if h["names"]]
+        aurs = [h for h in hist if h["aur"] and h.get("aur_secs") is not None]
+        self.prep = _med([h["prep"] for h in rep], 8.0)
+        self.per_pkg = _med([h["inst"] / len(h["names"]) for h in rep if h.get("inst") is not None], 0.15)
+        self.hook = _med([sum(d for _, d in h["hooks"]) for h in rep if h["hooks"]], 3.0)
+        self.per_aur = _med([h["aur_secs"] / len(h["aur"]) for h in aurs], 12.0)
+        self.aur_inst = _med([h.get("aur_inst") for h in aurs], 1.0)
+        self.aur_hook = _med([sum(d for _, d in h.get("aur_hooks") or []) for h in aurs], 2.0)
+        self.n_typ = max(1, round(_med([len(h["names"]) for h in rep], 9)))
+        self.aur_typ = round(_med([len(h["aur"]) for h in aurs], 0)) if len(aurs) * 2 > len(rep) else 0
+
+    def typical(self):
+        """What to expect before the package list is known: the usual update."""
+        return self.expect(["?"] * self.n_typ, ["?"] * self.aur_typ)
+
+    def size(self, name):
+        return self.sizes.get(name, self.med)
+
+    def expect(self, names, aur):
+        n, b = len(names), sum(self.size(x) for x in names)
+        e = {"prep": self.prep}
+        if n:
+            e["r_dl"] = b / self.rate + 0.005 * n + 0.5  # (measured: 1,218 packages, no per-package cost worth speaking of)
+            chk = self.ov + 0.01 * n + b / 400e6  # the keyring/integrity/file checks before anything is installed
+            ins = max(0.4, self.per_pkg * n) + b / 250e6
+            e["r_inst"] = chk + ins
+            e["_chk"] = chk / (chk + ins)  # how much of the stage is checking (it is most of it for small updates)
+            e["r_hook"] = self.hook
+        if aur:
+            e["a_build"] = self.per_aur * len(aur)
+            e["a_inst"] = self.aur_inst + 0.5
+            e["a_hook"] = self.aur_hook
+        return e
+
+
+def make_estimator():
+    hist, sizes = parse_history(), pkg_sizes()
+    if not hist or not sizes:
+        return None
+    return Estimator(hist, sizes, best_rate(load_profile(), hist, sizes)[0])
+
+
+def rescale_schedule(sched, end, length):
+    """Squash or stretch a fake log so the whole thing takes `length` seconds, keeping its proportions."""
+    last = max(1e-6, end - 0.8)
+    k = max(1.0, length) / last
+    return [(t * k, line) for t, line in sched], last * k + 0.8
+
+
+def _typical_hooks(hist, key="hooks"):
+    rows = [h[key] for h in hist if h.get(key)]
+    if not rows:
+        return list(DEFAULT_HOOKS)
+    count, secs, pos = collections.Counter(), collections.defaultdict(list), collections.defaultdict(list)
+    for hooks in rows:
+        for i, (n, d) in enumerate(hooks):
+            count[n] += 1
+            secs[n].append(d)
+            pos[n].append(i / max(1, len(hooks)))
+    keep = [n for n, c in count.items() if c >= 0.2 * len(rows)] or [n for n, _ in count.most_common(3)]
+    keep.sort(key=lambda n: statistics.mean(pos[n]))
+    return [(n, max(0.2, statistics.median(secs[n]))) for n in keep]
+
+
+def _spec(names, aur, sizes, rate, prep, inst, hooks, aur_secs, aur_inst, aur_hooks, dl=None, checks=None):
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    total = sum(sizes.get(n, med) for n in names)
+    n = len(names)
+    return {"names": names, "aur": aur, "sizes": sizes, "bytes": total, "rate": rate, "prep": prep,
+            "dl": dl if dl is not None else total / rate + 0.005 * n,
+            "checks": checks if checks is not None else 0.5 + 0.01 * n + total / 400e6,
+            "inst": inst, "hooks": hooks, "aur_secs": aur_secs, "aur_inst": aur_inst, "aur_hooks": aur_hooks}
+
+
+def spec_typical(hist, sizes, rate):
+    """The median real update: median package count, real package names/sizes, the hooks that usually run,
+    median prep/install/AUR times from your own history."""
+    rep = [h for h in hist if h["names"]]
+    aurs = [h for h in hist if h["aur"] and h.get("aur_secs") is not None]
+    n = max(1, round(_med([len(h["names"]) for h in rep], 9)))
+    pool = sorted(sizes) or [f"package-{i}" for i in range(n)]
+    names = random.Random(7).sample(pool, min(n, len(pool)))
+    per_pkg = _med([h["inst"] / len(h["names"]) for h in rep if h.get("inst") is not None], 0.15)
+    hooks = _typical_hooks(rep)
+    want = _med([sum(d for _, d in h["hooks"]) for h in rep if h["hooks"]], 0.0)  # the real total, not the sum of the medians
+    if want and hooks:
+        k = want / sum(d for _, d in hooks)
+        hooks = [(nm, max(0.1, d * k)) for nm, d in hooks]
+    n_aur = round(_med([len(h["aur"]) for h in aurs], 0)) if aurs else 0
+    aur_names = [a for a, _ in collections.Counter(a for h in aurs for a in h["aur"]).most_common(n_aur)]
+    total = sum(sizes.get(x, statistics.median(list(sizes.values())) if sizes else 300000) for x in names)
+    return _spec(names, aur_names, sizes, rate, _med([h["prep"] for h in rep], 8.0), max(0.4, per_pkg * n),
+                 hooks, _med([h["aur_secs"] for h in aurs], 0.0) if n_aur else 0.0,
+                 _med([h.get("aur_inst") for h in aurs], 1.0), _typical_hooks(aurs, "aur_hooks") if aurs else [],
+                 checks=overhead_of(hist, sizes) + 0.01 * n + total / 400e6)
+
+
+def spec_replay(h, hist, sizes, rate):
+    """A real past update, replayed with its own names and timings. Times that include you sitting at a
+    prompt (a 4-hour 'download') are replaced by what the update's size would really have taken."""
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    rep = [x for x in hist if x["names"]]
+    ov = overhead_of(hist, sizes)
+    n = len(h["names"])
+    total = sum(sizes.get(x, med) for x in h["names"])
+    expect = total / rate + ov + 0.005 * n  # what the download window should be
+    window = h["dl"]
+    if window is None or window > max(45.0, 3 * expect + 20):
+        window = expect
+    checks = min(ov + 0.01 * n + total / 400e6, window * 0.6)
+    prep_cap = max(40.0, 3 * _med([x["prep"] for x in rep], 8.0))
+    aur_cap = max(150.0, 4 * _med([x.get("aur_secs") for x in hist if x.get("aur_secs") is not None], 30.0))
+    inst = min(h["inst"] or 0.3, 10.0 + 0.5 * n)
+    clamp = lambda hooks: [(nm, min(d, 20.0)) for nm, d in hooks]
+    return _spec(h["names"], h["aur"], sizes, rate, min(h["prep"] if h["prep"] is not None else 8.0, prep_cap), max(0.3, inst),
+                 clamp(h["hooks"]) or list(DEFAULT_HOOKS), min(h.get("aur_secs") or 0.0, aur_cap), h.get("aur_inst") or 1.0,
+                 clamp(h.get("aur_hooks") or []) or ([] if not h["aur"] else list(DEFAULT_HOOKS)),
+                 dl=max(0.3, window - checks), checks=checks)
+
+
+def pretty_hook(name):
+    base = re.sub(r"^\d+-", "", re.sub(r"\.hook$", "", name)).replace("-", " ")
+    return base[:1].upper() + base[1:]
+
+
+def _hook_lines(hooks, first_gap):
+    out = []
+    for i, (n, secs) in enumerate(hooks, 1):
+        out.append((first_gap if i == 1 else hooks[i - 2][1], f"({i}/{len(hooks)}) {pretty_hook(n)}..."))
+    return out
+
+
+def build_parts(spec):
+    """A fake yay log with the timing of `spec`, in three parts: before the download, the download, and
+    everything after it. Each part is a list of (seconds since the previous line, line)."""
+    names, aur, sizes = list(spec["names"]), list(spec["aur"]), spec["sizes"]
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    w = [max(sizes.get(n, med), 1.0) for n in names]
+    W = sum(w) or 1.0
+    prep = max(1.0, spec["prep"])
+    pre, dl, post = [], [], []
+    total = len(names) + len(aur)
+    pre += [(0.0, ":: Synchronizing package databases..."), (prep * 0.45, ":: Searching AUR for updates..."),
+            (prep * 0.25, f":: {total} packages to upgrade/install.")]
+    for i, n in enumerate(names + aur):
+        pre.append((0.0, f"{total - i:2d}  {'aur' if n in aur else 'extra'}/{n}  1.0-1 -> 1.1-1"))
+    pre.append((0.1, '==> Packages to exclude: (eg: "1 2 3", "1-3", "^4" or repo name)'))
+    for n in aur:
+        pre += [(prep * 0.2 / len(aur), f"==> Making package: {n} 1.1-1 (Wed Nov  4 16:19:25 2026)"), (0.05, "==> Retrieving sources...")]
+    for i, n in enumerate(aur, 1):
+        pre.append((0.03, f":: ({i}/{len(aur)}) Parsing SRCINFO: {n}"))
+    pre += [(prep * 0.05, ":: Synchronizing package databases..."), (prep * 0.05, ":: Starting full system upgrade...")]
+
+    last_gap = 0.5
+    if names:
+        t_dl = max(0.2, spec["dl"])
+        dl += [(0.2, f"Packages ({len(names)}) " + "  ".join(names[:12])), (0.1, ":: Retrieving packages...")]
+        for i, n in enumerate(names):
+            dl.append((0.05 if i == 0 else t_dl * w[i - 1] / W, f" {n}-1.0-1-x86_64 downloading..."))
+        checks, share, sk = max(0.2, spec["checks"]), (0.3, 0.35, 0.15, 0.15, 0.05), spec.get("skip_checks", 0)
+        post.append((t_dl * w[-1] / W, CHECKS[sk] + "..."))
+        for k in range(sk + 1, 5):
+            post.append((checks * share[k - 1], CHECKS[k] + "..."))
+        post.append((checks * share[4], ":: Processing package changes..."))
+        wi = [0.4 * med + s for s in w]
+        WI, inst = sum(wi), max(0.3, spec["inst"])
+        for i, n in enumerate(names):
+            post.append((0.1 if i == 0 else inst * wi[i - 1] / WI, f"upgrading {n}..."))
+        hooks = spec["hooks"] or list(DEFAULT_HOOKS)
+        post.append((inst * wi[-1] / WI, ":: Running post-transaction hooks..."))
+        post += _hook_lines(hooks, 0.3)
+        last_gap = hooks[-1][1]
+    else:
+        dl.append((0.3, ":: there is nothing to do"))
+    if aur:
+        rnd = random.Random(len(aur) * 7 + len(names))
+        u = [rnd.uniform(0.6, 1.4) for _ in aur]
+        U = sum(u)
+        secs = max(1.0, spec["aur_secs"])
+        for k, n in enumerate(aur):
+            bt = secs * u[k] / U
+            post.append((last_gap, f"==> Making package: {n} 1.1-1 (Wed Nov  4 16:19:33 2026)"))
+            for j, (line, frac) in enumerate(BUILD_STEPS_FAKE):
+                post.append((0.05 if j == 0 else bt * BUILD_STEPS_FAKE[j - 1][1], line.format(n=n)))
+            last_gap = bt * BUILD_STEPS_FAKE[-1][1]
+        post += [(last_gap, "loading packages..."), (0.3, f"Packages ({len(aur)}) " + "  ".join(aur[:12]))]
+        for c in CHECKS:
+            post.append((0.25, c + "..."))
+        ai = max(0.3, spec["aur_inst"])
+        for i, n in enumerate(aur):
+            post.append((0.2 if i == 0 else ai / len(aur), f"upgrading {n}..."))
+        ahooks = spec["aur_hooks"] or list(DEFAULT_HOOKS)[:2]
+        post.append((ai / len(aur), ":: Running post-transaction hooks..."))
+        post += _hook_lines(ahooks, 0.3)
+        last_gap = ahooks[-1][1]
+    return pre, dl, post
+
+
+def compile_schedule(parts, speed=None):
+    """[(gap, line)...] parts -> ([(time, line)...], end time), scaled by --demo-speed."""
+    k = 1.0 if speed is None else speed
+    t, out = 0.0, []
+    for part in parts:
+        for gap, line in part:
+            t += gap * k
+            out.append((t, line))
+    return out, t + 0.8
+
+
+def describe(spec, rate_src=""):
+    n, a = len(spec["names"]), len(spec["aur"])
+    mb = spec["bytes"] / 1e6
+    out = [f"{n} repo package{'s' if n != 1 else ''} ({mb:,.0f} MB), download ~{spec['dl']:.0f}s at {spec['rate'] / 1e6:.1f} MB/s"
+           + (f" [{rate_src}]" if rate_src else ""),
+           f"prep ~{spec['prep']:.0f}s, install ~{spec['inst']:.1f}s, {len(spec['hooks'])} hooks"]
+    if a:
+        out.append(f"{a} AUR package{'s' if a != 1 else ''}, build+fetch ~{spec['aur_secs']:.0f}s")
+    return "; ".join(out)
+
+
+def demo_schedule_for(kind, args_speed, seed=None):
+    """(schedule, end, one-line description) for the data-driven demos; None if there's no history to use."""
+    hist = parse_history()
+    sizes = pkg_sizes()
+    if not hist or not sizes:
+        return None
+    rate, src = best_rate(load_profile(), hist, sizes)
+    if kind == "typical":
+        spec = spec_typical(hist, sizes, rate)
+        what = "a typical update (median of your history)"
+    else:
+        pool = [h for h in hist if h["names"]]
+        h = pool[-1] if kind == "last" else random.Random(seed).choice(pool)
+        spec = spec_replay(h, hist, sizes, rate)
+        what = f"your update of {time.strftime('%Y-%m-%d %H:%M', time.localtime(h['t']))}"
+    sched, end = compile_schedule(build_parts(spec), args_speed)
+    return sched, end, f"{what}: {describe(spec, src)}"
+
+
+def demo_info():
+    hist = parse_history()
+    sizes = pkg_sizes()
+    prof = load_profile()
+    print(f"history: {len(hist)} real yay runs found in {PACMAN_LOG}")
+    if not hist:
+        return
+    rep = [h for h in hist if h["names"]]
+    counts = sorted(len(h["names"]) for h in rep)
+    print(f"packages per update: median {statistics.median(counts):.0f}, mean {statistics.mean(counts):.0f}, "
+          f"min {counts[0]}, max {counts[-1]}")
+    print(f"prep: median {_med([h['prep'] for h in rep], 0):.0f}s   download window: median {_med([h['dl'] for h in rep], 0):.0f}s   "
+          f"install: median {_med([h['inst'] for h in rep], 0):.0f}s")
+    aurs = [h for h in hist if h["aur"] and h.get("aur_secs") is not None]
+    print(f"updates with AUR packages: {len(aurs)} of {len(hist)}; AUR phase median {_med([h['aur_secs'] for h in aurs], 0):.0f}s "
+          f"for a median {_med([len(h['aur']) for h in aurs], 0):.0f} package(s)")
+    rate, src = best_rate(prof, hist, sizes)
+    print(f"download speed used: {rate / 1e6:.1f} MB/s ({src})")
+    for s in (prof.get("rates") or [])[-5:]:
+        print(f"   sample: {s['bps'] / 1e6:.1f} MB/s from {s['src']} on {time.strftime('%Y-%m-%d', time.localtime(s['t']))}")
+    print("typical update ->", describe(spec_typical(hist, sizes, rate), src))
+
+
+def calibrate_speed():
+    """Measure real download speed with a few seconds of a real mirror download (nothing is installed,
+    nothing is written to disk) and remember it."""
+    sizes = pkg_sizes()
+    big = [n for n, _ in sorted(sizes.items(), key=lambda kv: -kv[1]) if sizes[n] >= 60 * 1024 ** 2][:3]
+    if not big or not shutil.which("curl"):
+        print("cannot calibrate: need curl and at least one big installed package")
+        return 1
+    d = tempfile.mkdtemp(prefix="uas-cal-")
+    try:
+        for name in big:
+            out = _pacman("-Sp", "--cachedir", d, "--print-format", "%l", name)
+            url = next((l for l in out.split() if l.startswith("http")), None)
+            if not url:
+                continue
+            r = subprocess.run(["curl", "-L", "-sS", "-o", "/dev/null", "--max-time", "10", "-w", "%{speed_download} %{size_download}", url],
+                               capture_output=True, text=True)
+            try:
+                bps, got = (float(x) for x in r.stdout.split()[:2])
+            except ValueError:
+                continue
+            if got > 5e6:
+                add_rate_sample(bps, "calibrate")
+                print(f"measured {bps / 1e6:.1f} MB/s ({got / 1e6:.0f} MB from {url.split('/')[2]}); saved")
+                return 0
+        print("could not get a usable measurement")
+        return 1
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def measured_rate(prog):
+    """Download speed observed during a real run, if the log gave us enough to know it."""
+    t0 = prog.stage_t.get("r_dl")
+    t1 = prog.stage_t.get("r_inst") or prog.dl_end  # the checks that follow a download are not download time
+    if prog.dl_bytes and t0 is not None and t1 is not None and t1 - t0 >= 3 and prog.dl_bytes >= 10e6:
+        return prog.dl_bytes / (t1 - t0)
+    return None
+
+
+def archive_old_log(path):
+    """Never lose a real log: before a new run overwrites it, keep the old one in runs/."""
+    try:
+        if path.exists() and path.stat().st_size > 0:
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            dest = RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(path.stat().st_mtime))}-previous.log"
+            shutil.move(str(path), str(dest))
+    except OSError:
+        pass
+
+
+def load_recording(path):
+    """A recorded real run (runs/*.jsonl: a line per chunk of output, with its time) as a demo schedule."""
+    sched, last = [], 0.0
+    with open(path) as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if "t" not in rec:  # the first line describes the run (which style, when); it is not output
+                continue
+            sched.append((rec["t"], rec["d"]))
+            last = rec["t"]
+    return sched, last + 0.8
 
 
 # --------------------------------------------------------------------------- every monitor
@@ -647,6 +2621,12 @@ class Screens:
             self.fullscreened = False
 
 
+def get_renderer(cache, name):
+    if name not in cache:
+        cache[name] = STYLES[name]()
+    return cache[name]
+
+
 def view(path):
     """Viewer: render whatever state the controller streams, until the socket closes."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -664,7 +2644,7 @@ def view(path):
     raw = termios.tcgetattr(fd)
     raw[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)  # read ^C as a byte, don't signal
     termios.tcsetattr(fd, termios.TCSADRAIN, raw)
-    rain, buf = Rain(), b""
+    cache, buf = {}, b""
     try:
         enter_screen()
         while True:
@@ -679,12 +2659,18 @@ def view(path):
                     return 0
                 buf += data
                 *lines, buf = buf.split(b"\n")
-                if lines:
+                events = []  # every event since the last render, so none is lost when frames are skipped
+                st = None
+                for ln in lines:
                     try:
-                        st = json.loads(lines[-1])
+                        st = json.loads(ln)
+                        events += st.get("v", [])
                     except ValueError:
                         continue
-                    sys.stdout.write(rain.frame(st["p"], st["s"], st["t"], st["h"], st["f"]))
+                if st is not None:
+                    sc = Scene.from_json(st)
+                    sc.ev = events[:8]
+                    sys.stdout.write(get_renderer(cache, st.get("y", "rain")).frame(sc))
                     sys.stdout.flush()
     except (OSError, BrokenPipeError):
         return 0
@@ -694,14 +2680,28 @@ def view(path):
 
 
 # --------------------------------------------------------------------------- main loop
-def run_ui(proc, logpath, demo, countdown, verb="shutting down", demo_fail=False, screens=None):
-    prog = Progress()
-    rain = Rain()
+def run_ui(proc, logpath, demo, countdown, verb="shutting down", demo_fail=False, screens=None,
+           style="rain", profile="normal", speed=None, show_style=False,
+           schedule=None, after=None, prog=None, keepalive=False, record=None, estimator=None):
+    """schedule: a ready-made fake log [(time, line)...], end time (else the hand-made demo for `profile`).
+    after: same shape; played once the real process exits cleanly (--demo-huge: real download, emulated rest).
+    prog: a Progress to use (so the caller can read what was measured). keepalive: keep sudo authenticated.
+    record: a file to write every chunk of real output to, with its time."""
+    prog = prog or Progress()
+    if estimator is not None and prog.estimator is None:
+        prog.estimator = estimator
+    cache = {}
+    names = list(STYLES)
     disp = 0.0
     hole, fade = 1.0, 0.0
+    en, idle, acc, spos = 0.0, 0.0, 0, 0.0
     offset = 0
     start = last = time.monotonic()
-    sched, demo_end = demo_schedule() if demo else ([], 0)
+    if demo:
+        sched, demo_end = (list(schedule[0]), schedule[1]) if schedule else demo_schedule(profile, speed)
+    else:
+        sched, demo_end = [], 0
+    mode, demo_t0, ka_t = ("demo" if demo else "real"), start, start
     phase, phase_t = "run", start
     retreat = None  # (from_disp, from_hole, from_fade, status text, return code or None = cancelled)
 
@@ -710,31 +2710,55 @@ def run_ui(proc, logpath, demo, countdown, verb="shutting down", demo_fail=False
         now = time.monotonic()
         dt = min(now - last, 0.25)
         last = now
+        ev = []
+        name = names[int((now - start) / CYCLE_SECS) % len(names)] if style == "cycle" else style
+        r = get_renderer(cache, name)
 
-        # Ctrl+C: pull the rain back instead of dropping straight to the shell.
+        # Ctrl+C: pull the effect back instead of dropping straight to the shell.
         if _stop["n"] and phase != "retreat":
             retreat = (disp, hole, fade, f"✗  cancelled  ·  not {verb}", None)
             phase, phase_t = "retreat", now
 
         if phase == "run":
-            if demo:
-                while sched and sched[0][0] <= now - start:
-                    prog.feed(sched.pop(0)[1] + "\n")
-                if demo_fail and (now - start) >= demo_end * 0.55:
+            rc = None
+            if mode == "real":
+                def read_new():
+                    nonlocal offset
+                    try:
+                        with open(logpath, "rb") as f:
+                            f.seek(offset)
+                            data = f.read()
+                            offset += len(data)
+                    except FileNotFoundError:
+                        return
+                    if data:
+                        text = data.decode("utf-8", "replace")
+                        prog.feed(text, now - start)
+                        if record is not None:
+                            record.write(json.dumps({"t": round(now - start, 3), "d": text}) + "\n")
+                            record.flush()
+
+                read_new()
+                rc = proc.poll()
+                if keepalive and now - ka_t > 60:  # a long download must not outlive the sudo timestamp
+                    ka_t = now
+                    subprocess.Popen(["sudo", "-n", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if rc == 0 and after is not None:  # the real part is done: carry straight on with the emulated rest
+                    read_new()
+                    prog.dl_end = now - start
+                    sched, demo_end = list(after[0]), after[1]
+                    mode, demo_t0, after, rc = "demo", now, None, None
+            if mode == "demo":
+                while sched and sched[0][0] <= now - demo_t0:
+                    line = sched.pop(0)[1] + "\n"
+                    prog.feed(line, now - start)
+                    if record is not None:  # the emulated rest is part of what was shown: keep it for replays
+                        record.write(json.dumps({"t": round(now - start, 3), "d": line}) + "\n")
+                if demo_fail and (now - demo_t0) >= demo_end * 0.55:
                     rc = 1
                 else:
-                    rc = 0 if (now - start) >= demo_end else None
-            else:
-                try:
-                    with open(logpath, "rb") as f:
-                        f.seek(offset)
-                        data = f.read()
-                        offset += len(data)
-                    if data:
-                        prog.feed(data.decode("utf-8", "replace"))
-                except FileNotFoundError:
-                    pass
-                rc = proc.poll()
+                    rc = 0 if (now - demo_t0) >= demo_end else None
+            ev, prog.ev = prog.ev, []
             if rc is not None and rc != 0:
                 retreat = (disp, hole, fade, f"✗  update failed (exit {rc})", rc)
                 phase, phase_t = "retreat", now
@@ -749,12 +2773,15 @@ def run_ui(proc, logpath, demo, countdown, verb="shutting down", demo_fail=False
             spin = SPINNER[int(now * 12) % len(SPINNER)]
             status = f"{spin}  {int(disp * 100):3d}%  ·  {prog.label}  ·  {elapsed // 60}:{elapsed % 60:02d}"
             hole, fade = 1.0, 0.0
+            acc = acc_of(prog.cur)
+            spos += (ORDER.index(prog.cur) - spos) * (1 - math.exp(-dt * 0.9))  # stage colour glides, never snaps
         elif phase == "countdown":
             e = now - phase_t
             disp = 1.0
             left = max(0.0, countdown - e)
             hole = left / countdown
             fade = 0.0
+            acc = 0
             status = f"✓  update complete  ·  {verb} in {math.ceil(left)}"
             if e >= countdown:
                 phase, phase_t = "fade", now
@@ -772,50 +2799,319 @@ def run_ui(proc, logpath, demo, countdown, verb="shutting down", demo_fail=False
         else:  # fade to black
             e = now - phase_t
             disp, hole = 1.0, 0.0
-            fade = min(1.0, e / 0.8)
+            fade = min(1.0, e / r.FADE_SECS)
             status = ""
-            if e >= 0.8:
+            if e >= r.FADE_SECS:
                 sys.stdout.write("\x1b[2J\x1b[H")
                 sys.stdout.flush()
                 return 0
 
-        sys.stdout.write(rain.frame(disp, status, now - start, hole, fade))
+        # how busy the update is right now, and how long it has been quiet: the renderers use these
+        # to keep long stretches without log lines alive
+        en = min(1.0, en * math.exp(-dt / 1.5) + 0.22 * len(ev))
+        idle = 0.0 if ev else idle + dt
+        sc = Scene(disp, status, now - start, hole, fade, acc, en, idle, ev, f"style: {name}" if show_style else "", spos)
+        sys.stdout.write(r.frame(sc))
         sys.stdout.flush()
         if screens is not None:
-            screens.tick(now, {"p": disp, "s": status, "t": now - start, "h": hole, "f": fade})
-        time.sleep(max(0.0, 1 / FPS - (time.monotonic() - now)))
+            screens.tick(now, sc.to_json(name))
+        time.sleep(max(0.0, 1 / r.FPS - (time.monotonic() - now)))
+
+
+def run_ambient(style, screens=None):
+    """--ambient: the style on its own, fully lit and with no text, forever (a screensaver /
+    wallpaper). Random events now and then keep it alive: stars flare, the odd supernova goes off.
+    Ctrl+C or q (in any of the windows) quits."""
+    r = get_renderer({}, style)
+    start = time.monotonic()
+    nxt = start + random.uniform(1.0, 4.0)
+    en = 0.0
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    raw = termios.tcgetattr(fd)
+    raw[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+    enter_screen()
+    try:
+        while not _stop["n"]:
+            now = time.monotonic()
+            if select.select([fd], [], [], 0)[0] and b"q" in os.read(fd, 32):
+                break
+            ev = []
+            if now >= nxt:
+                ev = ["dl"] * random.choice((1, 1, 1, 2))
+                nxt = now + random.uniform(1.5, 6.0)
+            en = min(1.0, en * 0.95 + 0.22 * len(ev))
+            sc = Scene(1.0, "", now - start, 0.0, 0.0, random.randrange(1, len(ACC_NAMES)), en, 0.0, ev, "", 0.0)
+            sys.stdout.write(r.frame(sc))
+            sys.stdout.flush()
+            if screens is not None:
+                screens.tick(now, sc.to_json(style))
+            time.sleep(max(0.0, 1 / r.FPS - (time.monotonic() - now)))
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+    return 0
+
+
+def title_card(text, secs=1.4):
+    """A moment of the style's name in mauve on a black screen, between the runs of --demo-all."""
+    enter_screen()
+    cols, rows = shutil.get_terminal_size((80, 24))
+    sys.stdout.write("\x1b[2J" + f"\x1b[{rows // 2 + 1};{max(1, (cols - len(text)) // 2 + 1)}H" + _fg(MAUVE) + text + "\x1b[0m")
+    sys.stdout.flush()
+    end = time.monotonic() + secs
+    while time.monotonic() < end and not _stop["n"]:
+        time.sleep(0.05)
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.flush()
+
+
+def spec_huge(hist, sizes, natives, aur, rate, real_download=True):
+    """Reinstalling everything: the real packages and sizes, with install, hook and AUR timing from history."""
+    base = spec_typical(hist, sizes, rate)
+    med = statistics.median(list(sizes.values())) if sizes else 300000
+    n, total = len(natives), sum(sizes.get(x, med) for x in natives)
+    per_pkg = _med([h["inst"] / len(h["names"]) for h in hist if h["names"] and h.get("inst") is not None], 0.15)
+    per_aur = _med([h["aur_secs"] / len(h["aur"]) for h in hist if h["aur"] and h.get("aur_secs")], 15.0)
+    return _spec(natives, aur, sizes, rate, base["prep"], max(2.0, per_pkg * n + total / 250e6), base["hooks"],
+                 per_aur * len(aur), 0.4 * len(aur) + 1.0, base["aur_hooks"] or list(DEFAULT_HOOKS)[:2],
+                 dl=0.5 if real_download else None,
+                 checks=(1.0 + 0.03 * n + total / 300e6) * (0.4 if real_download else 1.0))
+
+
+def start_huge(args):
+    """--demo-huge: really download every installed repo package into a throwaway cache (nothing is
+    installed), so the download phase and its pacing are real; the rest is emulated from your history."""
+    sizes = pkg_sizes(refresh=True)
+    natives, aur = native_pkgs(), foreign_pkgs()
+    if not sizes or not natives:
+        sys.exit("cannot read the package databases")
+    total = sum(sizes.get(n, 0) for n in natives)
+    base = Path(args.huge_dir or tempfile.gettempdir())
+    free = shutil.disk_usage(base).free
+    print(f"--demo-huge will download ALL {len(natives)} installed repo packages ({total / 1024 ** 3:.2f} GiB) into a")
+    print(f"temporary cache under {base} ({free / 1024 ** 3:.1f} GiB free). Nothing is installed or changed on your")
+    print("system, and the cache is deleted afterwards. The install, hooks and AUR rebuild are emulated.")
+    if free < int(total * 1.15) + 512 * 1024 ** 2:
+        sys.exit("not enough free space there (use --huge-dir to pick another place)")
+    if not args.yes and input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+        sys.exit("cancelled")
+    if subprocess.run(["sudo", "-v"]).returncode != 0:
+        sys.exit("sudo authentication failed")
+    hist = parse_history()
+    rate, src = best_rate(load_profile(), hist, sizes)
+    spec = spec_huge(hist, sizes, natives, aur, rate)
+    spec["skip_checks"] = 2  # pacman -Sw prints (and really does) the keyring and integrity checks itself
+    pre, _dl, post = build_parts(spec)
+    prog = Progress()
+    prog.estimator = Estimator(hist, sizes, rate)  # the bar is paced by expected seconds, not by guessed weights
+    header = "\n".join(l for _, l in pre) + "\n"
+    prog.feed(header, 0.0)  # the list of what is "to be updated", as yay would print it
+    after = compile_schedule([post], args.demo_speed)
+    cache = Path(tempfile.mkdtemp(prefix="uas-huge-", dir=base))
+    os.chmod(cache, 0o755)  # pacman downloads as an unprivileged user (DownloadUser=alpm), which must be able to enter it
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    logpath = RUNS_DIR / f"{stamp}-huge.log"
+    logf = open(logpath, "wb")
+    record = open(RUNS_DIR / f"{stamp}-huge.jsonl", "w")  # everything shown, with its time: replay it any time with --replay
+    record.write(json.dumps({"t": 0.0, "d": header}) + "\n")
+    proc = subprocess.Popen(["sudo", "pacman", "-Sw", "--noconfirm", "--cachedir", str(cache), *natives],
+                            stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, LC_ALL="C"), process_group=0)
+    return proc, cache, logpath, prog, after, record, f"{len(natives)} packages, {total / 1024 ** 3:.2f} GiB; rest emulated: {describe(spec, src)}"
+
+
+def db_lock_path():
+    try:
+        out = subprocess.run(["pacman-conf", "DBPath"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return Path(out or "/var/lib/pacman/") / "db.lck"
+
+
+def pacman_running():
+    """Is any package manager running right now? (If so a lock file is legitimate.)"""
+    try:
+        return subprocess.run(["pgrep", "-x", "pacman|pamac|yay|packagekitd|pamac-daemon"],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: assume it is
+
+
+def check_db_lock():
+    """Refuse to start behind a pacman lock: yay would wait on it forever, with nothing on screen to say so."""
+    lock = db_lock_path()
+    if not lock.exists():
+        return
+    if pacman_running():
+        sys.exit(f"{lock} exists and pacman/yay is running: another package operation is in progress.\n"
+                 "Wait for it to finish (or stop it) and run this again.")
+    print(f"{lock} exists but no package manager is running: it is a stale lock left by something that was killed.")
+    try:
+        answer = input("Remove it now (needs sudo)? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        sys.exit(f"Not starting. Remove it yourself with:  sudo rm {lock}")
+    if subprocess.run(["sudo", "rm", "-f", str(lock)]).returncode != 0:
+        sys.exit("could not remove the lock")
+
+
+def release_stale_lock():
+    """A pacman that was stopped can leave its lock behind. Remove it, but only if nothing is running."""
+    lock = db_lock_path()
+    if lock.exists() and not pacman_running():
+        subprocess.run(["sudo", "-n", "rm", "-f", str(lock)], capture_output=True)
+
+
+def clean_huge(proc, cache):
+    if proc is not None and proc.poll() is None:  # cancelled: nothing is being installed, so it is safe to stop
+        for sig, wait in ((signal.SIGINT, 20), (signal.SIGTERM, 10), (signal.SIGKILL, 5)):  # gently first: pacman releases its lock itself
+            try:
+                os.killpg(proc.pid, sig)
+            except (OSError, ProcessLookupError):
+                proc.send_signal(sig)
+            try:
+                proc.wait(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    release_stale_lock()
+    if cache and cache.exists():
+        r = subprocess.run(["sudo", "-n", "rm", "-rf", str(cache)], capture_output=True)  # pacman wrote it as root
+        if r.returncode != 0:
+            shutil.rmtree(cache, ignore_errors=True)
+        if cache.exists():
+            print(f"could not remove {cache}; delete it with: sudo rm -rf {cache}")
 
 
 def main():
     ap = argparse.ArgumentParser(description="yay -Syu with a progress animation, then shutdown")
     ap.add_argument("--no-shutdown", action="store_true", help="update but don't power off")
     ap.add_argument("--restart", action="store_true", help="reboot instead of powering off")
-    ap.add_argument("--demo", action="store_true", help="animation with fake progress only")
+    ap.add_argument("--demo", action="store_true", help="demo of a typical update, modelled on your own update history")
+    ap.add_argument("--demo-random", action="store_true", help="demo replaying a random real past update of yours (see --seed)")
+    ap.add_argument("--demo-last", action="store_true", help="demo replaying your most recent real update")
+    ap.add_argument("--seed", type=int, metavar="N", help="which random past update --demo-random picks")
+    ap.add_argument("--replay", type=Path, metavar="FILE", help="demo replaying a recorded real run (runs/*.jsonl)")
+    ap.add_argument("--demo-huge", action="store_true",
+                    help="really download every installed package into a temp cache (nothing is installed), emulate the rest")
+    ap.add_argument("--demo-huge-emulated", action="store_true",
+                    help="the same huge update, but with the download emulated too (nothing downloaded; use with --demo-length)")
+    ap.add_argument("--demo-length", type=float, metavar="SECONDS",
+                    help="squash/stretch any demo to this many seconds, keeping its proportions")
+    ap.add_argument("--huge-dir", metavar="DIR", help="where --demo-huge puts its temporary download cache (default /tmp)")
+    ap.add_argument("--yes", action="store_true", help="don't ask for confirmation (--demo-huge)")
+    ap.add_argument("--demo-info", action="store_true", help="show what the demos are modelled on, then exit")
+    ap.add_argument("--calibrate", action="store_true", help="measure your real download speed (a few seconds), then exit")
+    ap.add_argument("--demo-classic", action="store_true", help="the original hand-made demo (all phases made visible)")
+    ap.add_argument("--demo-small", action="store_true", help="demo of a tiny update (everything flies past)")
+    ap.add_argument("--demo-large", action="store_true", help="demo of a big update (long download, long install)")
+    ap.add_argument("--demo-all", action="store_true", help="demo every style one after another, each start to finish")
     ap.add_argument("--demo-fail", action="store_true", help="like --demo, but the fake update fails partway")
+    ap.add_argument("--demo-speed", type=float, metavar="X", help="demo timing multiplier (smaller = faster)")
+    ap.add_argument("--style", choices=[*STYLES, "random", "cycle", "all"], default="random",
+                    help="one of the styles, random (default: a different one each run) or cycle through all")
+    ap.add_argument("--show-style", action="store_true", help="print the style's name in the corner")
     ap.add_argument("--single", action="store_true", help="only use this terminal (no fullscreen on every monitor)")
+    ap.add_argument("--ambient", action="store_true",
+                    help="no update: just the animation, fully lit, forever (default style galaxy); q / Ctrl+C quits")
     ap.add_argument("--view", metavar="SOCKET", help=argparse.SUPPRESS)  # internal: per-monitor viewer
     ap.add_argument("--countdown", type=int, default=3, help="seconds on the closing screen (default 3)")
     ap.add_argument("--log", type=Path, default=DEFAULT_LOG)
     args = ap.parse_args()
     if args.view:
         return view(args.view)
+    if args.demo_info:
+        demo_info()
+        return 0
+    if args.calibrate:
+        return calibrate_speed()
+    if args.ambient:  # wallpaper mode: never touches yay, sudo or shutdown
+        if not sys.stdout.isatty():
+            sys.exit("update-and-shutdown needs a terminal")
+        style = "galaxy" if args.style == "random" else args.style
+        if style not in STYLES:
+            sys.exit(f"--ambient needs one style, not {style}")
+        signal.signal(signal.SIGINT, lambda *_: _stop.update(n=_stop["n"] + 1))
+        screens = Screens(not args.single)
+        try:
+            return run_ambient(style, screens)
+        finally:
+            screens.close()
+            leave_screen()
     args.countdown = max(1, args.countdown)
-    args.demo = args.demo or args.demo_fail
+    profile = "small" if args.demo_small else "large" if args.demo_large else "normal"
+    if args.demo_all:
+        args.style = "all"
+    # playing every style is a demo by definition: it must never start a real update
+    args.demo = (args.demo or args.demo_fail or args.demo_small or args.demo_large or args.demo_all or args.demo_classic
+                 or args.demo_random or args.demo_last or args.replay is not None or args.demo_huge_emulated
+                 or args.style == "all")
+    if args.demo_huge:
+        args.demo, args.no_shutdown = False, True  # a real download, but never a shutdown
+    if args.style == "random":
+        args.style = random.choice(list(STYLES))
 
     if not sys.stdout.isatty():
         sys.exit("update-and-shutdown needs a terminal")
     if os.geteuid() == 0:
         sys.exit("run as your normal user (yay/makepkg refuse to run as root)")
 
-    proc = None
-    if not args.demo:
+    schedule, summary, after, cache, prog, record, est = None, "", None, None, Progress(), None, None
+    data_driven = args.demo and not (args.demo_small or args.demo_large or args.demo_classic)
+    if data_driven or not args.demo:
+        est = make_estimator()  # paces the progress bar by expected seconds (real runs too)
+    if args.demo_huge_emulated:
+        hist, sizes = parse_history(), pkg_sizes()
+        natives, aurs = native_pkgs(), foreign_pkgs()
+        if not (hist and sizes and natives):
+            sys.exit("need your update history and package databases for this")
+        rate, src = best_rate(load_profile(), hist, sizes)
+        spec = spec_huge(hist, sizes, natives, aurs, rate, real_download=False)
+        sch, end = compile_schedule(build_parts(spec), args.demo_speed)
+        schedule, summary = (sch, end), f"every installed package, fully emulated: {describe(spec, src)}"
+    elif data_driven:
+        if args.replay is not None:
+            try:
+                schedule = load_recording(args.replay)
+                summary = f"replay of the recorded run {args.replay}"
+            except OSError as e:
+                sys.exit(f"cannot read {args.replay}: {e}")
+        else:
+            kind = "random" if args.demo_random else "last" if args.demo_last else "typical"
+            seed = args.seed if args.seed is not None else random.randrange(10 ** 6)
+            got = demo_schedule_for(kind, args.demo_speed, seed)
+            if got:
+                schedule, summary = (got[0], got[1]), got[2] + (f" [seed {seed}]" if kind == "random" else "")
+            else:
+                summary = "no update history found here, so this is the classic hand-made demo"
+    if args.demo and schedule is None and args.demo_length:
+        schedule = demo_schedule(profile, args.demo_speed)
+    if schedule is not None and args.demo_length:
+        schedule = rescale_schedule(schedule[0], schedule[1], args.demo_length)
+
+    proc, logpath = None, args.log
+    if args.demo_huge or not args.demo:
+        check_db_lock()
+    if args.demo_huge:
+        proc, cache, logpath, prog, after, record, summary = start_huge(args)
+    elif not args.demo:
         if shutil.which("yay") is None:
             sys.exit("yay not found")
         # Authenticate up front so nothing prompts for a password behind the animation.
         if subprocess.run(["sudo", "-v"]).returncode != 0:
             sys.exit("sudo authentication failed")
         args.log.parent.mkdir(parents=True, exist_ok=True)
+        archive_old_log(args.log)  # a new run never overwrites the log of an old one
         logf = open(args.log, "wb")
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        record = open(RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}.jsonl", "w")  # every chunk of output, with its time
+        record.write(json.dumps({"meta": {"style": args.style, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                          "command": " ".join(CMD)}}) + "\n")  # which look was on screen, for later
         env = dict(os.environ, LC_ALL="C")  # English output so the log parser works
         # Own process group: Ctrl+C in this terminal must not hit pacman mid-transaction.
         proc = subprocess.Popen(
@@ -826,9 +3122,27 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: _stop.update(n=_stop["n"] + 1))
     screens = Screens(not args.single)
     keep_screens = False
+    rc, bps = 1, None
     try:
-        rc = run_ui(proc, args.log, args.demo, args.countdown,
-                    "restarting" if args.restart else "shutting down", args.demo_fail, screens)
+        verb = "restarting" if args.restart else "shutting down"
+        if args.style == "all":  # every style in turn, each one a complete run, with a title card before it
+            names = list(STYLES)
+            for i, name in enumerate(names, 1):
+                _stop["n"] = 0
+                title_card(f"{i} / {len(names)}  ·  {name}")
+                if _stop["n"]:
+                    raise KeyboardInterrupt
+                rc = run_ui(proc, logpath, True, args.countdown, verb, args.demo_fail, screens,
+                            name, profile, args.demo_speed, args.show_style, schedule=schedule, estimator=est)
+                if rc != 0 and not args.demo_fail:
+                    break
+        else:
+            rc = run_ui(proc, logpath, args.demo, args.countdown, verb, args.demo_fail, screens,
+                        args.style, profile, args.demo_speed, args.show_style, schedule=schedule,
+                        after=after, prog=prog, keepalive=args.demo_huge, record=record, estimator=est)
+        bps = measured_rate(prog) if (rc == 0 and not args.demo) else None
+        if bps:  # save what this run showed BEFORE any shutdown: the machine will be gone a moment later
+            add_rate_sample(bps, "huge" if args.demo_huge else "real")
         if rc == 0 and not (args.demo or args.no_shutdown):
             # Power off while the screens are still black, so the old desktop doesn't flash back.
             keep_screens = True
@@ -844,7 +3158,11 @@ def main():
         screens.close()
         leave_screen()
         print(f"\nInterrupted. NOT {'restarting' if args.restart else 'shutting down'}.")
-        if proc is not None and proc.poll() is None:
+        if args.demo_huge:
+            clean_huge(proc, cache)
+            cache = None
+            print("download stopped and the temporary cache removed.")
+        elif proc is not None and proc.poll() is None:
             print(f"yay is still running (pid {proc.pid}); log: {args.log}")
             print("It keeps going in the background; do not kill it mid-transaction.")
         return 130
@@ -852,23 +3170,36 @@ def main():
         if not keep_screens:
             screens.close()
         leave_screen()
+        if record is not None:
+            record.close()
+        if args.demo_huge and cache is not None:
+            clean_huge(proc, cache)
+
+    if rc == 0 and not args.demo and bps:
+        print(f"download speed this run: {bps / 1e6:.1f} MB/s (saved, so --demo predicts better)")
 
     if rc != 0:
-        print(f"yay failed (exit code {rc}). NOT {'restarting' if args.restart else 'shutting down'}.\n")
+        print(f"{'pacman' if args.demo_huge else 'yay'} failed (exit code {rc}). NOT {'restarting' if args.restart else 'shutting down'}.\n")
         if args.demo_fail:
             print("(demo failure, no real update ran)")
             return rc
         try:
-            tail = args.log.read_text(errors="replace").splitlines()[-30:]
+            tail = [l if len(l) <= 160 else l[:157] + "..." for l in logpath.read_text(errors="replace").splitlines()[-30:]]
             print("\n".join(tail))
         except OSError:
             pass
-        print(f"\nFull log: {args.log}")
+        print(f"\nFull log: {logpath}")
         return rc
 
-    print("Update finished. Not shutting down or restarting (--demo / --no-shutdown).")
+    if summary:
+        print(f"Demo of {summary}")
+    if args.demo_huge:
+        print("--demo-huge finished; nothing was installed and the temporary cache is gone.")
+    else:
+        print("Update finished. Not shutting down or restarting (--demo / --no-shutdown).")
     return 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
